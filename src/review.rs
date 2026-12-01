@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use goose::{model_config::model_config_from_user_config, providers::create};
+use goose::model_config::model_config_from_user_config;
 use goose_providers::{
     canonical::maybe_get_canonical_model,
     conversation::{message::Message, token_usage::ProviderUsage},
@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+use crate::chatgpt_codex::create_provider;
 use crate::disclose;
 use crate::process::CommandExt as _;
 use crate::reporting::{self, ReportingArtifact, ReviewPhase};
@@ -480,7 +481,7 @@ pub async fn answer_buzz_review_question(
         .replace("{evidence}", &evidence);
     let model_config = model_config_from_user_config(provider_name, model)
         .context("Failed to configure Buzz question model")?;
-    let provider = create(provider_name, Vec::new())
+    let provider = create_provider(provider_name)
         .await
         .with_context(|| format!("Failed to create {provider_name} provider"))?;
     let messages = [Message::user().with_text(&user_prompt)];
@@ -502,7 +503,7 @@ const PROVIDER_PROBE_SYSTEM_PROMPT: &str = r#"Reply with the single word OK."#;
 pub async fn probe_provider(provider_name: &str, model: &str) -> Result<()> {
     let model_config = model_config_from_user_config(provider_name, model)
         .context("Failed to configure provider probe model")?;
-    let provider = create(provider_name, Vec::new())
+    let provider = create_provider(provider_name)
         .await
         .with_context(|| format!("Failed to create {provider_name} provider"))?;
     provider
@@ -1174,7 +1175,7 @@ pub async fn run_review(
     // 2. Create the configured LLM provider
     let model_config = model_config_from_user_config(&params.provider, &params.model)
         .context("Failed to configure finder model")?;
-    let provider = create(&params.provider, Vec::new())
+    let provider = create_provider(&params.provider)
         .await
         .with_context(|| format!("Failed to create {} provider", params.provider))?;
     let (input_price_per_m, output_price_per_m) = resolve_price_overrides(
@@ -2812,7 +2813,7 @@ async fn run_verification_pass(params: VerificationParams<'_>) -> Result<Verific
     }
     let model_config = model_config_from_user_config(params.provider_name, params.model)
         .context("Failed to configure verifier model")?;
-    let provider = create(params.provider_name, Vec::new())
+    let provider = create_provider(params.provider_name)
         .await
         .with_context(|| {
             format!(

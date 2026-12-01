@@ -424,7 +424,7 @@
             };
 
             provider = lib.mkOption {
-              type = lib.types.enum [ "openrouter" "anthropic" "openai" "google" ];
+              type = lib.types.enum [ "openrouter" "anthropic" "openai" "google" "chatgpt_codex" ];
               default = "openrouter";
               description = "Goose provider to use for reviews";
             };
@@ -436,7 +436,7 @@
             };
 
             verifierProvider = lib.mkOption {
-              type = lib.types.nullOr (lib.types.enum [ "openrouter" "anthropic" "openai" "google" ]);
+              type = lib.types.nullOr (lib.types.enum [ "openrouter" "anthropic" "openai" "google" "chatgpt_codex" ]);
               default = null;
               description = "Goose provider to use for the verifier pass. Defaults to services.fiach.provider when unset.";
             };
@@ -453,9 +453,16 @@
               description = "Omit replayed reasoning_content from brokered OpenAI chat-completion requests, for compatible endpoints that reject it. Does not affect direct requests or reasoning generation.";
             };
 
+            chatgptCodexTokenFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "/var/lib/fiach/chatgpt_codex/tokens.json";
+              description = "Writable path, outside the Nix store, of the ChatGPT OAuth token file used by the chatgpt_codex provider. Fiach rewrites it when tokens rotate. Defaults to Goose's cache under the service home (<dataDir>/.config/goose/chatgpt_codex/tokens.json).";
+            };
+
             environmentFile = lib.mkOption {
               type = lib.types.path;
-              description = "Path to environment file containing GITHUB_TOKEN and/or FORGEJO_TOKEN for the configured forges, the selected provider API key, TYPESAFE_API_KEY for live Jev deduplication, and optionally FIACH_SERVER_TOKEN and Buzz credentials.";
+              description = "Path to environment file containing GITHUB_TOKEN and/or FORGEJO_TOKEN for the configured forges, the selected provider API key (none for chatgpt_codex), TYPESAFE_API_KEY for live Jev deduplication, and optionally FIACH_SERVER_TOKEN and Buzz credentials.";
             };
 
             buzz = {
@@ -1082,6 +1089,7 @@
                       "GH_CONFIG_DIR=${cfg.dataDir}/.config/gh"
                       "RUST_LOG=${cfg.logFilter}"
                     ] ++ lib.optional cfg.openaiOmitReasoningContent "FIACH_OPENAI_OMIT_REASONING_CONTENT=true"
+                    ++ lib.optional (cfg.chatgptCodexTokenFile != null) "FIACH_CHATGPT_CODEX_TOKEN_FILE=${cfg.chatgptCodexTokenFile}"
                     ++ lib.optional (cfg.forgejoHost != null) "FORGEJO_HOST=${cfg.forgejoHost}";
                     Restart = "always";
                     RestartSec = "10s";

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use goose::{
     agents::platform_extensions::developer::DeveloperClient,
-    model_config::model_config_from_user_config, providers::create,
+    model_config::model_config_from_user_config,
 };
 use goose_providers::conversation::message::Message;
 use serde::{Deserialize, Serialize};
@@ -820,7 +820,7 @@ pub async fn run_child(input_path: PathBuf, cancel: CancellationToken) -> Result
         &input.config.model
     };
     let model_config = model_config_from_user_config(provider, model)?;
-    let provider = create(provider, vec![]).await?;
+    let provider = crate::chatgpt_codex::create_provider(provider).await?;
     let developer = developer_tools(workspace).await?;
     let reports = Arc::new(Mutex::new(None));
     let reporting: Arc<dyn HostTools> = Arc::new(reporting::ReportingClient {

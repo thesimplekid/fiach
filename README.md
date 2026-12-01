@@ -48,6 +48,7 @@ revision. Nothing is merged or closed.
 - **Environment Variables:**
   - `OPENROUTER_API_KEY`: For default OpenRouter LLM access.
   - `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GOOGLE_API_KEY`: Required only when using the matching direct provider.
+  - `FIACH_CHATGPT_CODEX_TOKEN_FILE`: Optional path of the ChatGPT OAuth token file for the `chatgpt_codex` provider, which needs no API key. See [ChatGPT subscription provider](#chatgpt-subscription-provider).
   - `TYPESAFE_API_KEY`: Enables optional Jev lane selection and live deduplication. Without it, all configured lanes run and deduplication uses the coordinator fallback.
   - `GITHUB_TOKEN`: Host-only token for GitHub PR discovery and permitted disclosure actions.
   - `FORGEJO_HOST` and `FORGEJO_TOKEN`: For authenticated Forgejo access. The host must match the repository URL (for example, `git.cashu.dev`); the token stays on the host.
@@ -110,7 +111,7 @@ searched, or diffed a file the finding cites. Verdict transcripts carry
 `execution`. Sandbox mode remains the credential boundary for the review
 process itself.
 
-The review agent can execute shell commands. In sandbox mode, provider API keys never enter the `systemd-nspawn` container. A per-job model broker on the host listens on Unix sockets bound read-only at `/run/fiach-broker`, and `fiach broker-bridge` inside the container exposes them on loopback ports through `OPENROUTER_HOST`, `OPENAI_HOST`, `ANTHROPIC_HOST`, `GOOGLE_HOST`, and `TYPESAFE_HOST`, with a random per-job key in the matching `*_API_KEY` variable. The broker:
+The review agent can execute shell commands. In sandbox mode, provider API keys never enter the `systemd-nspawn` container. A per-job model broker on the host listens on Unix sockets bound read-only at `/run/fiach-broker`, and `fiach broker-bridge` inside the container exposes them on loopback ports through `OPENROUTER_HOST`, `OPENAI_HOST`, `ANTHROPIC_HOST`, `GOOGLE_HOST`, `TYPESAFE_HOST`, and `CHATGPT_CODEX_HOST`, with a random per-job key in the matching `*_API_KEY` variable. The broker:
 
 - accepts only the endpoints Goose and Jev use and only the job's finder, verifier, and Jev models;
 - replaces the per-job key with the real credential and forwards to a fixed HTTPS upstream (the host's own `*_HOST` overrides still apply) without following redirects;
@@ -119,6 +120,62 @@ The review agent can execute shell commands. In sandbox mode, provider API keys 
 - quarantines the job when a request contains the per-job key, a real provider credential, or the planted GitHub token described below. A quarantined review fails and is never disclosed.
 
 Issue worker code and verify phases use the same broker with only their phase's model; regression checks get no model access.
+
+#### ChatGPT subscription provider
+
+`provider = "chatgpt_codex"` runs reviews on a ChatGPT Plus/Pro subscription
+instead of a metered API key. Models are the ones Goose lists for the provider,
+such as `gpt-5.5`.
+
+Setup:
+
+1. On any machine with a browser, log in with the Goose version pinned in
+   `Cargo.toml`: `goose configure`, choose ChatGPT Codex. Goose writes
+   `~/.config/goose/chatgpt_codex/tokens.json`. Fiach never runs this login
+   flow itself.
+2. Copy that file to the Fiach host as a secret, owned by the service user with
+   mode `0600`. The default location is Goose's own cache
+   (`$GOOSE_PATH_ROOT/config/chatgpt_codex/tokens.json`, or
+   `~/.config/goose/chatgpt_codex/tokens.json`); set
+   `FIACH_CHATGPT_CODEX_TOKEN_FILE` (NixOS: `chatgptCodexTokenFile`) to use
+   another path. The file and its directory must be writable and must not be
+   in the Nix store: Fiach replaces the file whenever the tokens rotate, so a
+   read-only or regenerated copy stops working after the first refresh.
+3. Set `provider = "chatgpt_codex"` and a model. No `*_API_KEY` is needed.
+
+How it works:
+
+- The tokens stay on the host. The broker accepts only
+  `POST /backend-api/codex/responses` for the job's models, swaps the per-job
+  key for the access token, and adds the `chatgpt-account-id` header. Access
+  token, refresh token, id token, and account id are all treated like provider
+  credentials: a request containing one quarantines the job.
+- Only the Fiach daemon refreshes, one refresh at a time, shortly before
+  expiry, and it writes the rotated tokens back before using them. Concurrent
+  jobs share one token, and a restart picks up the file. Do not run Goose or
+  another Fiach daemon against the same file: a second refresher spends the
+  refresh token and locks the other out.
+- If a refresh is rejected, Fiach keeps the file, logs that an operator must
+  log in again, and counts the failure against the provider circuit. Repeat
+  steps 1 and 2 to recover.
+- Unsandboxed runs (`fiach review --provider chatgpt_codex`) use the same
+  token file directly.
+
+Limits:
+
+- **Plan quota.** A subscription is one personal account with far less
+  throughput than the API. When the plan limit is reached ChatGPT answers
+  HTTP 429 until the plan window resets; these count toward the provider
+  circuit (`last_failure_reason: subscription_limit`), which pauses dispatch
+  and probes once per interval rather than failing queued reviews. There is no
+  fallback to another provider or account.
+- **No USD cost accounting.** Responses report token usage, but a subscription
+  has no per-token price, so `maxCostUsd` cannot be enforced for this provider.
+  Requests are counted and reported as unpriced. Setting `inputPricePerM` and
+  `outputPricePerM` makes Fiach budget the finder model against those nominal
+  prices.
+- **Data handling.** ChatGPT plan data handling differs from the API; plan
+  conversations may be used for training unless the account opts out.
 
 For OpenAI-compatible endpoints such as Numes that may reject replayed reasoning,
 set `FIACH_OPENAI_OMIT_REASONING_CONTENT=true` on the host, or set
@@ -819,11 +876,12 @@ The following options are available under `services.fiach`:
 | `allowedAuthorAssociations` | list of string | `["COLLABORATOR", "CONTRIBUTOR", "MEMBER", "OWNER"]` | GitHub PR author associations allowed to trigger daemon reviews. |
 | `maxWorkers` | integer | `1` | Maximum number of review jobs to run concurrently per polling query. `0` means unlimited. With multiple personas, each PR/persona pair is a review job. |
 | `drafts` | boolean | `false` | Whether to include draft PRs. |
-| `provider` | string | `"openrouter"` | Goose provider to use, such as `"openrouter"`, `"anthropic"`, `"openai"`, or `"google"`. |
+| `provider` | string | `"openrouter"` | Goose provider to use: `"openrouter"`, `"anthropic"`, `"openai"`, `"google"`, or `"chatgpt_codex"`. |
 | `model` | string | `"google/gemini-3.1-pro-preview"` | Model to use with the selected provider. |
 | `verifierProvider` | string or null | `null` | Provider to use for the verifier pass. Defaults to `provider` when unset. |
 | `verifierModel` | string or null | `null` | Model to use for the verifier pass. Defaults to `model` when unset. |
 | `environmentFile` | path | *none* | Environment file containing host-only forge tokens (`GITHUB_TOKEN` / `FORGEJO_TOKEN`), the selected provider API key, and optionally `FIACH_SERVER_TOKEN`. |
+| `chatgptCodexTokenFile` | string or null | `null` | Writable path of the ChatGPT OAuth token file for `provider = "chatgpt_codex"`. Defaults to Goose's cache under the service home. |
 | `forgejoHost` | string or null | `null` | Host authorized to receive `FORGEJO_TOKEN`, e.g. `git.cashu.dev`. |
 | `logFilter` | string | `"fiach=info,goose=warn,rmcp=warn,sacp=warn,reqwest=warn,hyper=warn,goose_providers::http_status=error"` | Tracing filter passed to `RUST_LOG` for the daemon and sandboxed review children. |
 | `persona` | string | `"builtin:security"` | Single persona source to use (e.g., `"builtin:security"`, `"builtin:pr-review"`, `"builtin:code-quality"`, or an absolute path). |
