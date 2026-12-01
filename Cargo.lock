@@ -2052,8 +2052,8 @@ dependencies = [
 
 [[package]]
 name = "goose"
-version = "1.60.0"
-source = "git+https://github.com/aaif-goose/goose?rev=bf074d6d114690de6cbe7edc925cb26efdf6f16a#bf074d6d114690de6cbe7edc925cb26efdf6f16a"
+version = "1.61.1"
+source = "git+https://github.com/aaif-goose/goose?rev=66a0e6ce7c1cbe7da735779adcbf2035144f2906#66a0e6ce7c1cbe7da735779adcbf2035144f2906"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -2140,8 +2140,8 @@ dependencies = [
 
 [[package]]
 name = "goose-acp-macros"
-version = "1.60.0"
-source = "git+https://github.com/aaif-goose/goose?rev=bf074d6d114690de6cbe7edc925cb26efdf6f16a#bf074d6d114690de6cbe7edc925cb26efdf6f16a"
+version = "1.61.1"
+source = "git+https://github.com/aaif-goose/goose?rev=66a0e6ce7c1cbe7da735779adcbf2035144f2906#66a0e6ce7c1cbe7da735779adcbf2035144f2906"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -2150,7 +2150,7 @@ dependencies = [
 [[package]]
 name = "goose-acp-types"
 version = "0.1.0-alpha.15"
-source = "git+https://github.com/aaif-goose/goose?rev=bf074d6d114690de6cbe7edc925cb26efdf6f16a#bf074d6d114690de6cbe7edc925cb26efdf6f16a"
+source = "git+https://github.com/aaif-goose/goose?rev=66a0e6ce7c1cbe7da735779adcbf2035144f2906#66a0e6ce7c1cbe7da735779adcbf2035144f2906"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -3296,7 +3296,7 @@ dependencies = [
 [[package]]
 name = "oi-kit-agent"
 version = "0.1.0-alpha.15"
-source = "git+https://github.com/aaif-goose/goose?rev=bf074d6d114690de6cbe7edc925cb26efdf6f16a#bf074d6d114690de6cbe7edc925cb26efdf6f16a"
+source = "git+https://github.com/aaif-goose/goose?rev=66a0e6ce7c1cbe7da735779adcbf2035144f2906#66a0e6ce7c1cbe7da735779adcbf2035144f2906"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3329,7 +3329,7 @@ dependencies = [
 [[package]]
 name = "oi-kit-context-management"
 version = "0.1.0-alpha.15"
-source = "git+https://github.com/aaif-goose/goose?rev=bf074d6d114690de6cbe7edc925cb26efdf6f16a#bf074d6d114690de6cbe7edc925cb26efdf6f16a"
+source = "git+https://github.com/aaif-goose/goose?rev=66a0e6ce7c1cbe7da735779adcbf2035144f2906#66a0e6ce7c1cbe7da735779adcbf2035144f2906"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3345,7 +3345,7 @@ dependencies = [
 [[package]]
 name = "oi-kit-download-manager"
 version = "0.1.0-alpha.15"
-source = "git+https://github.com/aaif-goose/goose?rev=bf074d6d114690de6cbe7edc925cb26efdf6f16a#bf074d6d114690de6cbe7edc925cb26efdf6f16a"
+source = "git+https://github.com/aaif-goose/goose?rev=66a0e6ce7c1cbe7da735779adcbf2035144f2906#66a0e6ce7c1cbe7da735779adcbf2035144f2906"
 dependencies = [
  "anyhow",
  "once_cell",
@@ -3358,7 +3358,7 @@ dependencies = [
 [[package]]
 name = "oi-kit-provider-types"
 version = "0.1.0-alpha.15"
-source = "git+https://github.com/aaif-goose/goose?rev=bf074d6d114690de6cbe7edc925cb26efdf6f16a#bf074d6d114690de6cbe7edc925cb26efdf6f16a"
+source = "git+https://github.com/aaif-goose/goose?rev=66a0e6ce7c1cbe7da735779adcbf2035144f2906#66a0e6ce7c1cbe7da735779adcbf2035144f2906"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3387,7 +3387,7 @@ dependencies = [
 [[package]]
 name = "oi-kit-providers"
 version = "0.1.0-alpha.15"
-source = "git+https://github.com/aaif-goose/goose?rev=bf074d6d114690de6cbe7edc925cb26efdf6f16a#bf074d6d114690de6cbe7edc925cb26efdf6f16a"
+source = "git+https://github.com/aaif-goose/goose?rev=66a0e6ce7c1cbe7da735779adcbf2035144f2906#66a0e6ce7c1cbe7da735779adcbf2035144f2906"
 dependencies = [
  "anyhow",
  "async-stream",

@@ -100,7 +100,7 @@
               lockFile = ./Cargo.lock;
               outputHashes = {
                 "buzz-client-0.1.0" = "sha256-qxOkoR44k3pr9+TmRSZWmRZRXt+56ohCrE4zwF+/nMM=";
-                "goose-1.60.0" = "sha256-E2SZ8hG2DH5x6cIY57jFE1ujvOrRwM7onmxZrd56Kws=";
+                "goose-1.61.1" = "sha256-Sxfq4fw/HiCCVWwomAeB9UW5wtYFGUFF1hp0x8cdKYY=";
               };
             };
 
