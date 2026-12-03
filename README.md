@@ -382,10 +382,21 @@ Set `FIACH_SERVER_TOKEN` to require `Authorization: Bearer <token>` or `X-Fiach-
   ```bash
   curl http://localhost:3000/ready
   ```
-- **Read Prometheus metrics:** exposes scheduler jobs, durable review status counts, and recorded review cost.
+- **Read Prometheus metrics:** exposes scheduler jobs, durable review status counts, and recorded review cost and usage.
   ```bash
   curl http://localhost:3000/metrics
   ```
+  Usage totals are sums over the stored review records, like the cost gauge:
+  `fiach_recorded_review_tokens{kind="input"|"cached_input"|"output"}`,
+  `fiach_recorded_review_compactions`, and
+  `fiach_recorded_review_duration_seconds`. Divide by the `fiach_reviews`
+  counts for per-review averages. `cached_input` is the part of `input` the
+  provider reported as served from its prompt cache; it stays 0 when the
+  provider does not report cache usage. For one review, `/reviews` returns the
+  same figures as `input_tokens`, `cached_input_tokens`, `output_tokens`,
+  `compactions`, and `duration_secs`. Cached tokens and compactions count agent
+  sessions (lanes, coordinator, verifier) and read as 0 on records written
+  before they were tracked.
 - **List all reviewed PRs:**
   ```bash
   curl http://localhost:3000/reviews

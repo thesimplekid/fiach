@@ -109,15 +109,23 @@ pub(crate) type StopCondition = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Provider usage, one entry per model call. Clones share the same log, so
 /// several sessions can account into one budget.
 #[derive(Clone, Default)]
-pub(crate) struct UsageLog(Arc<Mutex<Vec<ProviderUsage>>>);
+pub(crate) struct UsageLog {
+    calls: Arc<Mutex<Vec<ProviderUsage>>>,
+    compactions: Arc<AtomicU64>,
+}
 
 impl UsageLog {
     pub fn snapshot(&self) -> Vec<ProviderUsage> {
-        lock(&self.0).clone()
+        lock(&self.calls).clone()
+    }
+
+    /// Completed compactions across the sessions sharing this log.
+    pub fn compactions(&self) -> u64 {
+        self.compactions.load(Ordering::SeqCst)
     }
 
     fn push(&self, usage: ProviderUsage) {
-        lock(&self.0).push(usage);
+        lock(&self.calls).push(usage);
     }
 }
 
@@ -184,6 +192,11 @@ impl AgentLoop {
     /// Provider usage recorded so far, one entry per model call.
     pub fn usage(&self) -> Vec<ProviderUsage> {
         self.usage.snapshot()
+    }
+
+    /// Completed compactions recorded in this session's usage log.
+    pub fn compactions(&self) -> u64 {
+        self.usage.compactions()
     }
 
     /// Text of the assistant's final messages, after the last tool result or
@@ -425,6 +438,7 @@ impl EffectHandler<LoopSession, LoopEffect> for AgentLoop {
                 }
                 LoopEffect::CompactionUsage(usage) => {
                     self.context_tokens.store(0, Ordering::SeqCst);
+                    self.usage.compactions.fetch_add(1, Ordering::SeqCst);
                     self.usage.push(usage.clone());
                 }
                 LoopEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
@@ -1533,6 +1547,7 @@ mod tests {
         assert_eq!(agent.final_text(), "done");
         // The compaction call is billed like any other.
         assert_eq!(agent.usage().len(), 3);
+        assert_eq!(agent.compactions(), 1);
     }
 
     /// Model calls made by a two-turn reply whose calls each report
