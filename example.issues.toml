@@ -92,6 +92,8 @@ execution_blocked = "execution-blocked"
 # verifier_model = "your-verifier-model"
 # network = "veth" # Uses Fiach's existing subnet/NAT setup; "host" is explicit opt-in.
 # max_turns = 60
+# context_limit = 262144 # Model context window in tokens; sessions compact above 80% of it
+# verifier_context_limit = 200000 # Defaults to context_limit unless verifier_model is set
 # timeout_secs = 1800
 
 

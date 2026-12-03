@@ -1,5 +1,6 @@
 pub mod broker;
 pub mod buzz;
+pub mod chatgpt_codex;
 pub mod config;
 pub mod daemon;
 mod dedupe;

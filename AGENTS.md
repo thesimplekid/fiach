@@ -22,6 +22,7 @@ High-signal constraints and instructions for AI agents working in this repositor
 - `src/ledger.rs`: Per-PR findings ledger shared by all review kinds. The verifier rechecks open findings with `submit_prior_finding_status`; the host resolves an entry only with inspection evidence, and withdraws one (incorrect when reported) only when `git diff` also shows its cited files unchanged since the report. Maintainer thread replies reach the recheck as untrusted claims; and `review_verdicts` turns open findings into request-changes/approve review events. Inline comments carry a hidden `fiach-finding:<id>` marker so resolutions are answered in their thread (GitHub only).
 - `src/repo_guidance.rs`: Reads the reviewed repository's rule docs and `.agents/skills`/`.claude/skills` from the PR base commit (never the head), loads review skills with their linked Markdown docs, and writes `.fiach-repo-guidance.md` for lanes, coordinator, and verifier.
 - `src/broker.rs`: Per-job host model broker. Sandboxes get per-job keys and reach providers through it; real provider credentials never enter a sandbox. Also holds the host-wide provider `CircuitBreaker` that every job's broker feeds; while open, the scheduler pauses dispatch and the daemon probes the provider.
+- `src/chatgpt_codex.rs`: ChatGPT subscription provider (`chatgpt_codex`). `TokenStore` is the only owner and refresher of the host OAuth token file; `CodexProvider` replaces Goose's provider so a sandbox can reach the broker with only its per-job key. Create providers with `chatgpt_codex::create_provider`, not Goose's `create`.
 - `flake.nix`: Package, dev shell, and NixOS module. The module can configure finder and verifier provider/model settings.
 - `.agents/skills/`: Domain skills (e.g., `cashu`).
 
@@ -52,6 +53,7 @@ High-signal constraints and instructions for AI agents working in this repositor
 ## Dependencies & Overrides (CRITICAL)
 
 - **DO NOT** casually change dependency pins or overrides in `Cargo.toml` / `Cargo.lock`; Goose and RMCP versions are sensitive. All Goose crates (`goose`, `goose-providers`, `goose-agent`, `goose-context-management`) share one git rev, and `flake.nix` pins its vendored hash.
+- **Upstream to track — context-window discovery**: the pinned Goose OpenAI provider reads only `meta.n_ctx` from `/v1/models`, so models that advertise `context_window` (e.g. Maple's `ergo`) fall back to 128,000 tokens and need `context_limit` set by hand (fiach issue #71). The fix is [aaif-goose/goose#13850](https://github.com/aaif-goose/goose/pull/13850) (issue #13849). When bumping the Goose rev, check whether it has merged; once the pin includes it, confirm discovery works without `context_limit`, keep the setting as an override only, and update the README's "Context window and compaction" section and this note.
 
 ## Development Setup
 

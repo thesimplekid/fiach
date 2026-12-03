@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use goose::{model_config::model_config_from_user_config, providers::create};
+use goose::model_config::model_config_from_user_config;
 use goose_providers::{
     canonical::maybe_get_canonical_model,
     conversation::{message::Message, token_usage::ProviderUsage},
@@ -18,12 +19,16 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+use crate::chatgpt_codex::create_provider;
 use crate::disclose;
 use crate::process::CommandExt as _;
 use crate::reporting::{self, ReportingArtifact, ReviewPhase};
 use crate::state;
 use crate::workspace;
-use agent_loop::{AgentLoop, HostTools, LoopConfig, LoopRetry, ReplyEnd};
+use agent_loop::{
+    AgentLoop, HostTools, LoopConfig, LoopRetry, ReplyEnd, session_model_config,
+    verifier_context_limit,
+};
 
 pub(crate) mod agent_loop;
 mod lanes;
@@ -399,6 +404,10 @@ pub struct ReviewParams {
     pub max_review_lanes: usize,
     /// Maximum number of turns for the agent
     pub max_turns: u32,
+    /// Context window in tokens that compaction measures against; None leaves it to the provider.
+    pub context_limit: Option<NonZeroUsize>,
+    /// Verifier context window; None uses `context_limit` unless `verifier_model` is set.
+    pub verifier_context_limit: Option<NonZeroUsize>,
     /// Timeout in minutes for the session
     pub timeout_mins: u64,
     /// Timeout per lane attempt (any replacement gets the same); None preserves the derived default.
@@ -480,7 +489,7 @@ pub async fn answer_buzz_review_question(
         .replace("{evidence}", &evidence);
     let model_config = model_config_from_user_config(provider_name, model)
         .context("Failed to configure Buzz question model")?;
-    let provider = create(provider_name, Vec::new())
+    let provider = create_provider(provider_name)
         .await
         .with_context(|| format!("Failed to create {provider_name} provider"))?;
     let messages = [Message::user().with_text(&user_prompt)];
@@ -502,7 +511,7 @@ const PROVIDER_PROBE_SYSTEM_PROMPT: &str = r#"Reply with the single word OK."#;
 pub async fn probe_provider(provider_name: &str, model: &str) -> Result<()> {
     let model_config = model_config_from_user_config(provider_name, model)
         .context("Failed to configure provider probe model")?;
-    let provider = create(provider_name, Vec::new())
+    let provider = create_provider(provider_name)
         .await
         .with_context(|| format!("Failed to create {provider_name} provider"))?;
     provider
@@ -1172,9 +1181,9 @@ pub async fn run_review(
     }
 
     // 2. Create the configured LLM provider
-    let model_config = model_config_from_user_config(&params.provider, &params.model)
+    let model_config = session_model_config(&params.provider, &params.model, params.context_limit)
         .context("Failed to configure finder model")?;
-    let provider = create(&params.provider, Vec::new())
+    let provider = create_provider(&params.provider)
         .await
         .with_context(|| format!("Failed to create {} provider", params.provider))?;
     let (input_price_per_m, output_price_per_m) = resolve_price_overrides(
@@ -1836,6 +1845,11 @@ pub async fn run_review(
                     .as_deref()
                     .unwrap_or(&params.provider),
                 model: params.verifier_model.as_deref().unwrap_or(&params.model),
+                context_limit: verifier_context_limit(
+                    params.verifier_context_limit,
+                    params.verifier_model.as_deref(),
+                    params.context_limit,
+                ),
                 max_retries: params.max_retries,
                 retry_delay_secs: params.retry_delay_secs,
                 timeout_mins: params.timeout_mins,
@@ -2793,6 +2807,7 @@ struct VerificationParams<'a> {
     repo_guidance: &'a str,
     provider_name: &'a str,
     model: &'a str,
+    context_limit: Option<NonZeroUsize>,
     max_retries: u32,
     retry_delay_secs: u64,
     timeout_mins: u64,
@@ -2810,9 +2825,10 @@ async fn run_verification_pass(params: VerificationParams<'_>) -> Result<Verific
             ..VerificationStats::default()
         });
     }
-    let model_config = model_config_from_user_config(params.provider_name, params.model)
-        .context("Failed to configure verifier model")?;
-    let provider = create(params.provider_name, Vec::new())
+    let model_config =
+        session_model_config(params.provider_name, params.model, params.context_limit)
+            .context("Failed to configure verifier model")?;
+    let provider = create_provider(params.provider_name)
         .await
         .with_context(|| {
             format!(
@@ -3549,6 +3565,7 @@ Reviewed the PR and found no vulnerabilities.
             repo_guidance: "",
             provider_name: "invalid-provider",
             model: "invalid-model",
+            context_limit: None,
             max_retries: 0,
             retry_delay_secs: 0,
             timeout_mins: 1,

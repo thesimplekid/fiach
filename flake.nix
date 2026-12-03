@@ -100,7 +100,7 @@
               lockFile = ./Cargo.lock;
               outputHashes = {
                 "buzz-client-0.1.0" = "sha256-qxOkoR44k3pr9+TmRSZWmRZRXt+56ohCrE4zwF+/nMM=";
-                "goose-1.60.0" = "sha256-E2SZ8hG2DH5x6cIY57jFE1ujvOrRwM7onmxZrd56Kws=";
+                "goose-1.61.1" = "sha256-Sxfq4fw/HiCCVWwomAeB9UW5wtYFGUFF1hp0x8cdKYY=";
               };
             };
 
@@ -424,7 +424,7 @@
             };
 
             provider = lib.mkOption {
-              type = lib.types.enum [ "openrouter" "anthropic" "openai" "google" ];
+              type = lib.types.enum [ "openrouter" "anthropic" "openai" "google" "chatgpt_codex" ];
               default = "openrouter";
               description = "Goose provider to use for reviews";
             };
@@ -436,7 +436,7 @@
             };
 
             verifierProvider = lib.mkOption {
-              type = lib.types.nullOr (lib.types.enum [ "openrouter" "anthropic" "openai" "google" ]);
+              type = lib.types.nullOr (lib.types.enum [ "openrouter" "anthropic" "openai" "google" "chatgpt_codex" ]);
               default = null;
               description = "Goose provider to use for the verifier pass. Defaults to services.fiach.provider when unset.";
             };
@@ -453,9 +453,16 @@
               description = "Omit replayed reasoning_content from brokered OpenAI chat-completion requests, for compatible endpoints that reject it. Does not affect direct requests or reasoning generation.";
             };
 
+            chatgptCodexTokenFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "/var/lib/fiach/chatgpt_codex/tokens.json";
+              description = "Writable path, outside the Nix store, of the ChatGPT OAuth token file used by the chatgpt_codex provider. Fiach rewrites it when tokens rotate. Defaults to Goose's cache under the service home (<dataDir>/.config/goose/chatgpt_codex/tokens.json).";
+            };
+
             environmentFile = lib.mkOption {
               type = lib.types.path;
-              description = "Path to environment file containing GITHUB_TOKEN and/or FORGEJO_TOKEN for the configured forges, the selected provider API key, TYPESAFE_API_KEY for live Jev deduplication, and optionally FIACH_SERVER_TOKEN and Buzz credentials.";
+              description = "Path to environment file containing GITHUB_TOKEN and/or FORGEJO_TOKEN for the configured forges, the selected provider API key (none for chatgpt_codex), TYPESAFE_API_KEY for live Jev deduplication, and optionally FIACH_SERVER_TOKEN and Buzz credentials.";
             };
 
             buzz = {
@@ -586,6 +593,18 @@
               type = lib.types.int;
               default = 60;
               description = "Maximum number of turns for the agent (prevents runaway costs)";
+            };
+
+            contextLimit = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "Model context window in tokens. Sessions compact above 80% of it. When unset, the provider's value applies, or 128000 for models it does not know.";
+            };
+
+            verifierContextLimit = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "Verifier model context window in tokens. Defaults to services.fiach.contextLimit unless verifierModel is set.";
             };
 
             timeoutMins = lib.mkOption {
@@ -1023,6 +1042,10 @@
                         verifier_provider = cfg.verifierProvider;
                       } // lib.optionalAttrs (cfg.verifierModel != null) {
                         verifier_model = cfg.verifierModel;
+                      } // lib.optionalAttrs (cfg.contextLimit != null) {
+                        context_limit = cfg.contextLimit;
+                      } // lib.optionalAttrs (cfg.verifierContextLimit != null) {
+                        verifier_context_limit = cfg.verifierContextLimit;
                       } // lib.optionalAttrs (cfg.withSkill != null) {
                         with_skill = cfg.withSkill;
                       } // lib.optionalAttrs (cfg.triggerMention != null) {
@@ -1082,6 +1105,7 @@
                       "GH_CONFIG_DIR=${cfg.dataDir}/.config/gh"
                       "RUST_LOG=${cfg.logFilter}"
                     ] ++ lib.optional cfg.openaiOmitReasoningContent "FIACH_OPENAI_OMIT_REASONING_CONTENT=true"
+                    ++ lib.optional (cfg.chatgptCodexTokenFile != null) "FIACH_CHATGPT_CODEX_TOKEN_FILE=${cfg.chatgptCodexTokenFile}"
                     ++ lib.optional (cfg.forgejoHost != null) "FORGEJO_HOST=${cfg.forgejoHost}";
                     Restart = "always";
                     RestartSec = "10s";

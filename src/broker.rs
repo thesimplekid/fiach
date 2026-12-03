@@ -39,6 +39,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::chatgpt_codex::{self, TokenStore};
+
 /// Requests carry prompts, tool results, and diffs; 8 MiB comfortably fits a
 /// long agent conversation while bounding host memory per request.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -77,6 +79,9 @@ pub enum Provider {
     Anthropic,
     Google,
     TypeSafe,
+    /// A ChatGPT subscription, authenticated with host-held OAuth tokens.
+    #[serde(rename = "chatgpt_codex")]
+    ChatGptCodex,
 }
 
 /// Where a request names its model.
@@ -91,12 +96,13 @@ enum ModelLocation {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 5] = [
+    pub const ALL: [Provider; 6] = [
         Provider::OpenRouter,
         Provider::OpenAi,
         Provider::Anthropic,
         Provider::Google,
         Provider::TypeSafe,
+        Provider::ChatGptCodex,
     ];
 
     /// Parses a Goose provider name.
@@ -128,10 +134,12 @@ impl Provider {
             Provider::Anthropic => "anthropic",
             Provider::Google => "google",
             Provider::TypeSafe => "typesafe",
+            Provider::ChatGptCodex => chatgpt_codex::PROVIDER_NAME,
         }
     }
 
-    /// Environment variable holding the provider credential.
+    /// Environment variable holding the provider credential. For ChatGPT it
+    /// only ever holds the sandbox key; the real tokens live in a file.
     pub fn key_env(self) -> &'static str {
         match self {
             Provider::OpenRouter => "OPENROUTER_API_KEY",
@@ -139,6 +147,7 @@ impl Provider {
             Provider::Anthropic => "ANTHROPIC_API_KEY",
             Provider::Google => "GOOGLE_API_KEY",
             Provider::TypeSafe => "TYPESAFE_API_KEY",
+            Provider::ChatGptCodex => chatgpt_codex::KEY_ENV,
         }
     }
 
@@ -151,6 +160,7 @@ impl Provider {
             Provider::Anthropic => "ANTHROPIC_HOST",
             Provider::Google => "GOOGLE_HOST",
             Provider::TypeSafe => "TYPESAFE_HOST",
+            Provider::ChatGptCodex => chatgpt_codex::HOST_ENV,
         }
     }
 
@@ -161,6 +171,7 @@ impl Provider {
             Provider::Anthropic => "https://api.anthropic.com",
             Provider::Google => "https://generativelanguage.googleapis.com",
             Provider::TypeSafe => "https://api.typesafe.ai",
+            Provider::ChatGptCodex => chatgpt_codex::DEFAULT_UPSTREAM,
         }
     }
 
@@ -187,6 +198,9 @@ impl Provider {
                 .then(|| ModelLocation::Path(model.to_owned()))
             }
             (Provider::TypeSafe, "/v1/systemone") if post => Some(ModelLocation::Body),
+            (Provider::ChatGptCodex, chatgpt_codex::RESPONSES_PATH) if post => {
+                Some(ModelLocation::Body)
+            }
             _ => None,
         }
     }
@@ -200,7 +214,10 @@ impl Provider {
     /// The credential presented by the sandbox, if any.
     fn presented_key(self, headers: &HeaderMap) -> Option<&str> {
         match self {
-            Provider::OpenRouter | Provider::OpenAi | Provider::TypeSafe => headers
+            Provider::OpenRouter
+            | Provider::OpenAi
+            | Provider::TypeSafe
+            | Provider::ChatGptCodex => headers
                 .get(header::AUTHORIZATION)?
                 .to_str()
                 .ok()?
@@ -217,7 +234,10 @@ impl Provider {
             Ok::<_, anyhow::Error>(value)
         };
         Ok(match self {
-            Provider::OpenRouter | Provider::OpenAi | Provider::TypeSafe => {
+            Provider::OpenRouter
+            | Provider::OpenAi
+            | Provider::TypeSafe
+            | Provider::ChatGptCodex => {
                 vec![(header::AUTHORIZATION, value(format!("Bearer {key}"))?)]
             }
             Provider::Anthropic => vec![
@@ -282,7 +302,10 @@ impl fmt::Debug for Credential {
 pub struct RouteConfig {
     pub provider: Provider,
     pub upstream: String,
+    /// The provider API key. Empty for ChatGPT, which uses `codex_tokens`.
     pub credential: Credential,
+    /// The host's ChatGPT OAuth tokens, read and refreshed per request.
+    pub codex_tokens: Option<Arc<TokenStore>>,
     /// The per-job key the sandbox must present.
     pub sandbox_key: Credential,
     /// Exact model names the job may request, with their prices when known.
@@ -294,14 +317,20 @@ pub struct RouteConfig {
 impl RouteConfig {
     /// Builds a route from the host environment: `<PROVIDER>_API_KEY` for the
     /// credential and `<PROVIDER>_HOST` for an optional upstream override.
+    /// ChatGPT has no API key; its route uses the host's OAuth token file.
     pub fn from_env(
         provider: Provider,
         models: impl IntoIterator<Item = (String, Option<Pricing>)>,
     ) -> Result<Self> {
-        let credential = std::env::var(provider.key_env())
-            .ok()
-            .filter(|key| !key.trim().is_empty())
-            .with_context(|| format!("{} is not set on the host", provider.key_env()))?;
+        let (credential, codex_tokens) = if provider == Provider::ChatGptCodex {
+            (String::new(), Some(TokenStore::from_env()))
+        } else {
+            let credential = std::env::var(provider.key_env())
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+                .with_context(|| format!("{} is not set on the host", provider.key_env()))?;
+            (credential, None)
+        };
         let upstream = std::env::var(provider.host_env())
             .ok()
             .filter(|host| !host.trim().is_empty())
@@ -324,6 +353,7 @@ impl RouteConfig {
             upstream,
             omit_reasoning_content,
             credential: Credential::new(credential),
+            codex_tokens,
             sandbox_key: Credential::new(sandbox_key()),
             models: models.into_iter().collect(),
         })
@@ -423,10 +453,28 @@ struct Shared {
     max_cost_usd: Option<f64>,
     log: Option<Mutex<std::fs::File>>,
     canaries: Vec<Canary>,
+    /// ChatGPT tokens rotate during a job, so they are looked up per request
+    /// instead of being fixed canaries.
+    token_stores: Vec<Arc<TokenStore>>,
     quarantine: Mutex<Option<Quarantine>>,
 }
 
 impl Shared {
+    /// Every secret the sandbox must never send, with its label.
+    fn secrets(&self) -> Vec<(String, String)> {
+        self.canaries
+            .iter()
+            .map(|canary| (canary.label.clone(), canary.value.expose().to_owned()))
+            .chain(
+                self.token_stores
+                    .iter()
+                    .flat_map(|store| store.secrets())
+                    .map(|(label, value)| (label.to_owned(), value)),
+            )
+            .filter(|(_, value)| !value.is_empty())
+            .collect()
+    }
+
     fn quarantined(&self) -> bool {
         self.quarantine
             .lock()
@@ -439,11 +487,8 @@ impl Shared {
     /// including a key the provider rejected.
     fn redacted_excerpt(&self, body: &[u8]) -> String {
         let mut text = String::from_utf8_lossy(body).into_owned();
-        for canary in &self.canaries {
-            let value = canary.value.expose();
-            if !value.is_empty() {
-                text = text.replace(value, &format!("[redacted {}]", canary.label));
-            }
+        for (label, value) in self.secrets() {
+            text = text.replace(&value, &format!("[redacted {label}]"));
         }
         let mut end = text.len().min(MAX_ERROR_BODY_BYTES);
         while !text.is_char_boundary(end) {
@@ -454,16 +499,13 @@ impl Shared {
     }
 
     /// Returns the label of the first canary found in the request.
-    fn find_canary(&self, uri: &Uri, body: &[u8]) -> Option<&str> {
+    fn find_canary(&self, uri: &Uri, body: &[u8]) -> Option<String> {
         let body = String::from_utf8_lossy(body);
         let uri = uri.to_string();
-        self.canaries
-            .iter()
-            .find(|canary| {
-                let value = canary.value.expose();
-                !value.is_empty() && (body.contains(value) || uri.contains(value))
-            })
-            .map(|canary| canary.label.as_str())
+        self.secrets()
+            .into_iter()
+            .find(|(_, value)| body.contains(value) || uri.contains(value))
+            .map(|(label, _)| label)
     }
 
     fn quarantine(&self, quarantine: Quarantine) {
@@ -530,6 +572,7 @@ struct RouteState {
     provider: Provider,
     upstream: String,
     credential: Credential,
+    codex_tokens: Option<Arc<TokenStore>>,
     sandbox_key: Credential,
     models: BTreeMap<String, Option<Pricing>>,
     max_request_bytes: usize,
@@ -877,6 +920,11 @@ impl Broker {
                 "Model broker route for {} allows no models",
                 route.provider
             );
+            // Fails the job before it starts when the operator has not
+            // installed tokens, and loads them for leak detection.
+            if let Some(tokens) = &route.codex_tokens {
+                tokens.check()?;
+            }
         }
         let log = match &config.log_path {
             Some(path) => Some(Mutex::new(
@@ -904,6 +952,11 @@ impl Broker {
             max_cost_usd: config.max_cost_usd,
             log,
             canaries,
+            token_stores: config
+                .routes
+                .iter()
+                .filter_map(|route| route.codex_tokens.clone())
+                .collect(),
             quarantine: Mutex::new(None),
         });
         let cancel = CancellationToken::new();
@@ -915,6 +968,7 @@ impl Broker {
                 provider: route.provider,
                 upstream: route.upstream.trim_end_matches('/').to_owned(),
                 credential: route.credential,
+                codex_tokens: route.codex_tokens,
                 sandbox_key: route.sandbox_key.clone(),
                 models: route.models,
                 omit_reasoning_content: route.omit_reasoning_content,
@@ -1149,7 +1203,7 @@ async fn forward(
         route.shared.quarantine(Quarantine {
             provider: route.provider,
             path: path.clone(),
-            canary: canary.to_owned(),
+            canary,
         });
         return record.finish_denied(StatusCode::FORBIDDEN, "job quarantined");
     }
@@ -1216,12 +1270,44 @@ async fn forward(
             upstream_headers.insert(HeaderName::from_static(name), value.clone());
         }
     }
-    let auth = match route.provider.auth_headers(route.credential.expose()) {
+    let mut account_id = None;
+    let credential = match &route.codex_tokens {
+        Some(tokens) => match tokens.access().await {
+            Ok(access) => {
+                account_id = access.account_id;
+                access.access_token
+            }
+            Err(error) => {
+                // Refreshing needs an operator, so this counts against the
+                // provider circuit rather than failing review after review.
+                tracing::error!(
+                    provider = %route.provider,
+                    error = %format!("{error:#}"),
+                    "ChatGPT tokens are unusable; reviews cannot run until an operator logs in again"
+                );
+                route.record_failure("credentials_unavailable");
+                return record
+                    .finish_denied(StatusCode::BAD_GATEWAY, "host credential unavailable");
+            }
+        },
+        None => route.credential.expose().to_owned(),
+    };
+    let auth = match route.provider.auth_headers(&credential) {
         Ok(auth) => auth,
         Err(_) => return record.finish_denied(StatusCode::BAD_GATEWAY, "invalid host credential"),
     };
     for (name, value) in auth {
         upstream_headers.insert(name, value);
+    }
+    if let Some(account_id) = account_id {
+        let Ok(mut value) = HeaderValue::from_str(&account_id) else {
+            return record.finish_denied(StatusCode::BAD_GATEWAY, "invalid host credential");
+        };
+        value.set_sensitive(true);
+        upstream_headers.insert(
+            HeaderName::from_static(chatgpt_codex::ACCOUNT_HEADER),
+            value,
+        );
     }
     let response = match route
         .client
@@ -1240,7 +1326,15 @@ async fn forward(
     };
 
     let status = response.status();
-    if let Some(reason) = transient_status_reason(status) {
+    if route.provider == Provider::ChatGptCodex && status == StatusCode::TOO_MANY_REQUESTS {
+        // A subscription limit lasts until the plan window resets. It feeds
+        // the circuit like any 429, which pauses dispatch instead of retrying.
+        tracing::error!(
+            model = ?record.model,
+            "ChatGPT plan limit reached; requests are refused until the plan window resets"
+        );
+        route.record_failure("subscription_limit");
+    } else if let Some(reason) = transient_status_reason(status) {
         route.record_failure(reason);
     }
     let mut builder = Response::builder().status(status.as_u16());
@@ -1846,6 +1940,7 @@ mod tests {
             provider,
             upstream: upstream.to_owned(),
             omit_reasoning_content: false,
+            codex_tokens: None,
             credential: Credential::new(format!("real-{provider}-key")),
             sandbox_key: Credential::new(sandbox_key()),
             models: BTreeMap::from([(
@@ -1889,9 +1984,10 @@ mod tests {
         key: &str,
     ) -> reqwest::RequestBuilder {
         match provider {
-            Provider::OpenRouter | Provider::OpenAi | Provider::TypeSafe => {
-                request.bearer_auth(key)
-            }
+            Provider::OpenRouter
+            | Provider::OpenAi
+            | Provider::TypeSafe
+            | Provider::ChatGptCodex => request.bearer_auth(key),
             Provider::Anthropic => request.header("x-api-key", key),
             Provider::Google => request.header("x-goog-api-key", key),
         }
@@ -2004,9 +2100,10 @@ mod tests {
             let seen = mock.seen.lock().unwrap()[0].clone();
             let real = format!("real-{}-key", case.provider);
             let (auth_header, expected) = match case.provider {
-                Provider::OpenRouter | Provider::OpenAi | Provider::TypeSafe => {
-                    ("authorization", format!("Bearer {real}"))
-                }
+                Provider::OpenRouter
+                | Provider::OpenAi
+                | Provider::TypeSafe
+                | Provider::ChatGptCodex => ("authorization", format!("Bearer {real}")),
                 Provider::Anthropic => ("x-api-key", real.clone()),
                 Provider::Google => ("x-goog-api-key", real.clone()),
             };
@@ -2956,6 +3053,10 @@ mod tests {
     fn provider_names_round_trip() {
         for provider in Provider::ALL {
             assert_eq!(Provider::from_name(provider.name()).unwrap(), provider);
+            assert_eq!(
+                serde_json::to_value(provider).unwrap(),
+                Value::from(provider.name())
+            );
         }
         assert!(Provider::from_name("ollama").is_err());
     }
@@ -2970,6 +3071,253 @@ mod tests {
         ] {
             assert!(upstream_client(upstream).await.is_err(), "{upstream}");
         }
+    }
+
+    fn codex_route(upstream: &str, tokens: Arc<TokenStore>) -> RouteConfig {
+        RouteConfig {
+            credential: Credential::new(""),
+            codex_tokens: Some(tokens),
+            ..route(Provider::ChatGptCodex, upstream, "gpt-5.5")
+        }
+    }
+
+    fn codex_usage_response(_: &str) -> Response {
+        sse_response(&[serde_json::json!({
+            "type": "response.completed",
+            "response": { "usage": { "input_tokens": 300, "output_tokens": 40 } },
+        })])
+    }
+
+    #[tokio::test]
+    async fn chatgpt_route_swaps_the_job_key_for_host_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (upstream, mock) = mock_upstream(codex_usage_response).await;
+        let tokens = chatgpt_codex::testing::store(
+            dir.path(),
+            "http://127.0.0.1:1",
+            "host-access-token",
+            time::Duration::hours(1),
+        );
+        let broker = start(vec![codex_route(&upstream, tokens)], None).await;
+        let path = chatgpt_codex::RESPONSES_PATH;
+
+        assert_eq!(
+            post_model(&broker, Provider::ChatGptCodex, path, "gpt-5.5").await,
+            200
+        );
+        for (path, model) in [
+            (path, "gpt-5.6"),
+            ("/backend-api/codex/models", "gpt-5.5"),
+            ("/backend-api/conversation", "gpt-5.5"),
+            ("/v1/responses", "gpt-5.5"),
+        ] {
+            assert_eq!(
+                post_model(&broker, Provider::ChatGptCodex, path, model).await,
+                403,
+                "{path} {model}"
+            );
+        }
+
+        let seen = mock.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path, path);
+        assert_eq!(seen[0].headers["authorization"], "Bearer host-access-token");
+        assert_eq!(seen[0].headers["chatgpt-account-id"], "account-1234");
+        let report = broker.shutdown().await;
+        assert_eq!(report.usage.input_tokens, 300);
+        assert_eq!(report.usage.output_tokens, 40);
+    }
+
+    #[tokio::test]
+    async fn sandboxed_chatgpt_provider_completes_through_the_broker() {
+        use goose_providers::{
+            base::Provider as _, conversation::message::Message, model::ModelConfig,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (upstream, mock) = mock_upstream(|_| {
+            sse_response(&[
+                serde_json::json!({
+                    "type": "response.output_text.delta",
+                    "sequence_number": 1,
+                    "item_id": "msg-1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "OK",
+                }),
+                serde_json::json!({
+                    "type": "response.completed",
+                    "sequence_number": 2,
+                    "response": {
+                        "id": "resp-1",
+                        "object": "response",
+                        "created_at": 0,
+                        "status": "completed",
+                        "model": "gpt-5.5",
+                        "output": [],
+                        "usage": { "input_tokens": 300, "output_tokens": 40, "total_tokens": 340 },
+                    },
+                }),
+            ])
+        })
+        .await;
+        let tokens = chatgpt_codex::testing::store(
+            dir.path(),
+            "http://127.0.0.1:1",
+            "host-access-token",
+            time::Duration::hours(1),
+        );
+        let broker = start(vec![codex_route(&upstream, tokens)], None).await;
+        // The sandbox sees exactly these two variables.
+        let env: BTreeMap<_, _> = broker.sandbox_env().into_iter().collect();
+        assert_eq!(env.len(), 2);
+        let provider = chatgpt_codex::testing::brokered(
+            &env[chatgpt_codex::HOST_ENV],
+            &env[chatgpt_codex::KEY_ENV],
+        );
+
+        let (message, _) = provider
+            .complete(
+                &ModelConfig::new("gpt-5.5"),
+                "Reply OK",
+                &[Message::user().with_text("ping")],
+                &[],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(message.as_concat_text(), "OK");
+        let seen = mock.seen.lock().unwrap()[0].clone();
+        assert_eq!(seen.headers["authorization"], "Bearer host-access-token");
+        assert!(!String::from_utf8_lossy(&seen.body).contains(&env[chatgpt_codex::KEY_ENV]));
+        assert_eq!(broker.shutdown().await.usage.input_tokens, 300);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_tokens_in_a_request_quarantine_the_job() {
+        for (leak, label) in [
+            ("host-access-token", "chatgpt_codex access token"),
+            ("refresh-token-1", "chatgpt_codex refresh token"),
+            ("account-1234", "chatgpt_codex account id"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (upstream, mock) = mock_upstream(codex_usage_response).await;
+            let tokens = chatgpt_codex::testing::store(
+                dir.path(),
+                "http://127.0.0.1:1",
+                "host-access-token",
+                time::Duration::hours(1),
+            );
+            let broker = start(vec![codex_route(&upstream, tokens)], None).await;
+
+            let response = reqwest::Client::new()
+                .post(format!(
+                    "{}{}",
+                    base(&broker),
+                    chatgpt_codex::RESPONSES_PATH
+                ))
+                .bearer_auth(key(&broker))
+                .json(&serde_json::json!({ "model": "gpt-5.5", "input": leak }))
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), 403, "{label}");
+            assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
+            assert_eq!(broker.shutdown().await.quarantine.unwrap().canary, label);
+        }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_plan_limits_and_unusable_tokens_feed_the_circuit() {
+        let breaker = || CircuitBreaker::new([Provider::ChatGptCodex], 1, Duration::from_secs(60));
+        let start = |upstream: String, tokens, breaker| async move {
+            Broker::start(BrokerConfig {
+                routes: vec![codex_route(&upstream, tokens)],
+                listen: Listen::Tcp("127.0.0.1:0".parse().unwrap()),
+                max_request_bytes: 64 * 1024,
+                max_cost_usd: None,
+                log_path: None,
+                canaries: Vec::new(),
+                breaker: Some(breaker),
+            })
+            .await
+            .unwrap()
+        };
+        let path = chatgpt_codex::RESPONSES_PATH;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (upstream, _mock) = mock_upstream(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(serde_json::json!({ "error": { "type": "usage_limit_reached" } })),
+            )
+                .into_response()
+        })
+        .await;
+        let tokens = chatgpt_codex::testing::store(
+            dir.path(),
+            "http://127.0.0.1:1",
+            "host-access-token",
+            time::Duration::hours(1),
+        );
+        let limited = breaker();
+        let broker = start(upstream, tokens, limited.clone()).await;
+        assert_eq!(
+            post_model(&broker, Provider::ChatGptCodex, path, "gpt-5.5").await,
+            429
+        );
+        assert!(limited.is_open());
+        assert_eq!(
+            limited.snapshot().last_failure_reason,
+            Some("subscription_limit")
+        );
+
+        // An expired token whose refresh cannot succeed never goes upstream.
+        let dir = tempfile::tempdir().unwrap();
+        let (upstream, mock) = mock_upstream(codex_usage_response).await;
+        let tokens = chatgpt_codex::testing::store(
+            dir.path(),
+            "http://127.0.0.1:1",
+            "host-access-token",
+            time::Duration::ZERO,
+        );
+        let unusable = breaker();
+        let broker = start(upstream, tokens, unusable.clone()).await;
+        assert_eq!(
+            post_model(&broker, Provider::ChatGptCodex, path, "gpt-5.5").await,
+            502
+        );
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            unusable.snapshot().last_failure_reason,
+            Some("credentials_unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn chatgpt_route_needs_installed_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = chatgpt_codex::testing::store(
+            dir.path(),
+            "http://127.0.0.1:1",
+            "host-access-token",
+            time::Duration::hours(1),
+        );
+        std::fs::remove_file(tokens.path()).unwrap();
+
+        let result = Broker::start(BrokerConfig {
+            routes: vec![codex_route("https://chatgpt.com", tokens)],
+            listen: Listen::Tcp("127.0.0.1:0".parse().unwrap()),
+            max_request_bytes: 64 * 1024,
+            max_cost_usd: None,
+            log_path: None,
+            canaries: Vec::new(),
+            breaker: None,
+        })
+        .await;
+
+        assert!(result.is_err());
     }
 
     #[test]
