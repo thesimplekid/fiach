@@ -216,6 +216,14 @@ enum Commands {
         #[arg(long)]
         max_turns: Option<u32>,
 
+        /// Context window in tokens that compaction measures against. Defaults to the provider's value.
+        #[arg(long)]
+        context_limit: Option<std::num::NonZeroUsize>,
+
+        /// Verifier context window in tokens. Defaults to --context-limit unless --verifier-model is set.
+        #[arg(long)]
+        verifier_context_limit: Option<std::num::NonZeroUsize>,
+
         /// Timeout in minutes for each review phase (lanes, verifier, duplicate decisions)
         #[arg(long)]
         timeout_mins: Option<u64>,
@@ -355,6 +363,14 @@ enum Commands {
         /// Maximum number of turns for the agent
         #[arg(long)]
         max_turns: Option<u32>,
+
+        /// Context window in tokens that compaction measures against. Defaults to the provider's value.
+        #[arg(long)]
+        context_limit: Option<std::num::NonZeroUsize>,
+
+        /// Verifier context window in tokens. Defaults to --context-limit unless --verifier-model is set.
+        #[arg(long)]
+        verifier_context_limit: Option<std::num::NonZeroUsize>,
 
         /// Timeout in minutes for each review session
         #[arg(long)]
@@ -593,6 +609,8 @@ async fn main() -> Result<()> {
             review_lanes,
             max_review_lanes,
             max_turns,
+            context_limit,
+            verifier_context_limit,
             timeout_mins,
             lane_timeout_mins,
             db_path,
@@ -687,6 +705,9 @@ async fn main() -> Result<()> {
                     review_lane_conditions: review_lane_conditions.clone(),
                     max_review_lanes,
                     max_turns: max_turns.or(rev_cfg.max_turns).unwrap_or(60),
+                    context_limit: context_limit.or(rev_cfg.context_limit),
+                    verifier_context_limit: verifier_context_limit
+                        .or(rev_cfg.verifier_context_limit),
                     timeout_mins: timeout_mins.or(rev_cfg.timeout_mins).unwrap_or(30),
                     lane_timeout_mins: lane_timeout_mins.or(rev_cfg.lane_timeout_mins),
                     db_path: db_path.clone(),
@@ -767,6 +788,8 @@ async fn main() -> Result<()> {
             review_lanes,
             max_review_lanes,
             max_turns,
+            context_limit,
+            verifier_context_limit,
             timeout_mins,
             lane_timeout_mins,
             db_path,
@@ -942,6 +965,9 @@ async fn main() -> Result<()> {
                 review_lane_conditions,
                 max_review_lanes,
                 max_turns: max_turns.or(daemon_cfg.max_turns).unwrap_or(60),
+                context_limit: context_limit.or(daemon_cfg.context_limit),
+                verifier_context_limit: verifier_context_limit
+                    .or(daemon_cfg.verifier_context_limit),
                 timeout_mins: timeout_mins.or(daemon_cfg.timeout_mins).unwrap_or(30),
                 lane_timeout_mins: lane_timeout_mins.or(daemon_cfg.lane_timeout_mins),
                 db_path: db_path

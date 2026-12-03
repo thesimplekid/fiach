@@ -53,6 +53,7 @@ High-signal constraints and instructions for AI agents working in this repositor
 ## Dependencies & Overrides (CRITICAL)
 
 - **DO NOT** casually change dependency pins or overrides in `Cargo.toml` / `Cargo.lock`; Goose and RMCP versions are sensitive. All Goose crates (`goose`, `goose-providers`, `goose-agent`, `goose-context-management`) share one git rev, and `flake.nix` pins its vendored hash.
+- **Upstream to track — context-window discovery**: the pinned Goose OpenAI provider reads only `meta.n_ctx` from `/v1/models`, so models that advertise `context_window` (e.g. Maple's `ergo`) fall back to 128,000 tokens and need `context_limit` set by hand (fiach issue #71). The fix is [aaif-goose/goose#13850](https://github.com/aaif-goose/goose/pull/13850) (issue #13849). When bumping the Goose rev, check whether it has merged; once the pin includes it, confirm discovery works without `context_limit`, keep the setting as an override only, and update the README's "Context window and compaction" section and this note.
 
 ## Development Setup
 

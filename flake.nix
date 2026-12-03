@@ -595,6 +595,18 @@
               description = "Maximum number of turns for the agent (prevents runaway costs)";
             };
 
+            contextLimit = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "Model context window in tokens. Sessions compact above 80% of it. When unset, the provider's value applies, or 128000 for models it does not know.";
+            };
+
+            verifierContextLimit = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "Verifier model context window in tokens. Defaults to services.fiach.contextLimit unless verifierModel is set.";
+            };
+
             timeoutMins = lib.mkOption {
               type = lib.types.int;
               default = 30;
@@ -1030,6 +1042,10 @@
                         verifier_provider = cfg.verifierProvider;
                       } // lib.optionalAttrs (cfg.verifierModel != null) {
                         verifier_model = cfg.verifierModel;
+                      } // lib.optionalAttrs (cfg.contextLimit != null) {
+                        context_limit = cfg.contextLimit;
+                      } // lib.optionalAttrs (cfg.verifierContextLimit != null) {
+                        verifier_context_limit = cfg.verifierContextLimit;
                       } // lib.optionalAttrs (cfg.withSkill != null) {
                         with_skill = cfg.withSkill;
                       } // lib.optionalAttrs (cfg.triggerMention != null) {

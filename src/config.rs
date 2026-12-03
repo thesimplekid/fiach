@@ -59,6 +59,10 @@ pub struct DaemonConfig {
     pub review_lane_conditions: HashMap<String, String>,
     pub max_review_lanes: Option<usize>,
     pub max_turns: Option<u32>,
+    /// Context window in tokens that compaction measures against; None leaves it to the provider.
+    pub context_limit: Option<std::num::NonZeroUsize>,
+    /// Verifier context window; None uses `context_limit` unless `verifier_model` is set.
+    pub verifier_context_limit: Option<std::num::NonZeroUsize>,
     pub timeout_mins: Option<u64>,
     /// Timeout per lane attempt (any replacement gets the same); None preserves the derived default.
     pub lane_timeout_mins: Option<std::num::NonZeroU64>,
@@ -118,6 +122,10 @@ pub struct ReviewConfig {
     pub review_lane_conditions: HashMap<String, String>,
     pub max_review_lanes: Option<usize>,
     pub max_turns: Option<u32>,
+    /// Context window in tokens that compaction measures against; None leaves it to the provider.
+    pub context_limit: Option<std::num::NonZeroUsize>,
+    /// Verifier context window; None uses `context_limit` unless `verifier_model` is set.
+    pub verifier_context_limit: Option<std::num::NonZeroUsize>,
     pub timeout_mins: Option<u64>,
     /// Timeout per lane attempt (any replacement gets the same); None preserves the derived default.
     pub lane_timeout_mins: Option<std::num::NonZeroU64>,

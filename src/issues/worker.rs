@@ -6,10 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use goose::{
-    agents::platform_extensions::developer::DeveloperClient,
-    model_config::model_config_from_user_config,
-};
+use goose::agents::platform_extensions::developer::DeveloperClient;
 use goose_providers::conversation::message::Message;
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, sync::Mutex};
@@ -22,6 +19,7 @@ use super::{
 };
 use crate::review::agent_loop::{
     AgentLoop, HostTools, LoopConfig, LoopRetry, PlatformTools, ReplyEnd, StopCondition,
+    session_model_config, verifier_context_limit,
 };
 
 mod reporting;
@@ -819,7 +817,16 @@ pub async fn run_child(input_path: PathBuf, cancel: CancellationToken) -> Result
     } else {
         &input.config.model
     };
-    let model_config = model_config_from_user_config(provider, model)?;
+    let context_limit = if verify {
+        verifier_context_limit(
+            input.config.verifier_context_limit,
+            input.config.verifier_model.as_deref(),
+            input.config.context_limit,
+        )
+    } else {
+        input.config.context_limit
+    };
+    let model_config = session_model_config(provider, model, context_limit)?;
     let provider = crate::chatgpt_codex::create_provider(provider).await?;
     let developer = developer_tools(workspace).await?;
     let reports = Arc::new(Mutex::new(None));

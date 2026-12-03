@@ -169,6 +169,12 @@ pub struct WorkerConfig {
     pub network: String,
     #[serde(default = "turns")]
     pub max_turns: u32,
+    /// Context window in tokens that compaction measures against; None leaves it to the provider.
+    #[serde(default)]
+    pub context_limit: Option<std::num::NonZeroUsize>,
+    /// Verifier context window; None uses `context_limit` unless `verifier_model` is set.
+    #[serde(default)]
+    pub verifier_context_limit: Option<std::num::NonZeroUsize>,
     #[serde(default = "timeout")]
     pub timeout_secs: u64,
 }

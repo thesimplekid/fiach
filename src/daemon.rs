@@ -138,6 +138,8 @@ pub struct DaemonParams {
     pub review_lane_conditions: HashMap<String, String>,
     pub max_review_lanes: usize,
     pub max_turns: u32,
+    pub context_limit: Option<std::num::NonZeroUsize>,
+    pub verifier_context_limit: Option<std::num::NonZeroUsize>,
     pub timeout_mins: u64,
     /// Timeout per lane attempt (any replacement gets the same); None preserves the derived default.
     pub lane_timeout_mins: Option<std::num::NonZeroU64>,
@@ -1467,6 +1469,8 @@ async fn process_daemon_job(
                 review_lane_conditions: params.review_lane_conditions.clone(),
                 max_review_lanes: params.max_review_lanes,
                 max_turns: params.max_turns,
+                context_limit: params.context_limit,
+                verifier_context_limit: params.verifier_context_limit,
                 timeout_mins: params.timeout_mins,
                 lane_timeout_mins: params.lane_timeout_mins,
                 db_path: params.db_path.clone(),
@@ -2021,6 +2025,12 @@ async fn run_sandboxed_review(
     cmd.arg("--review-kind").arg(&review_params.review_kind);
     cmd.arg("--max-turns")
         .arg(review_params.max_turns.to_string());
+    if let Some(limit) = review_params.context_limit {
+        cmd.arg("--context-limit").arg(limit.to_string());
+    }
+    if let Some(limit) = review_params.verifier_context_limit {
+        cmd.arg("--verifier-context-limit").arg(limit.to_string());
+    }
     cmd.arg("--timeout-mins")
         .arg(review_params.timeout_mins.to_string());
     if let Some(minutes) = review_params.lane_timeout_mins {

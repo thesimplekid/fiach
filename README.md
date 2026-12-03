@@ -293,6 +293,28 @@ as **unverified**, with the exhausted phase in the JSON and Markdown artifacts.
 They are reported as incomplete and do not trigger disclosure, even when
 `notify_on_empty` is enabled.
 
+### Context window and compaction
+
+Each agent session summarizes its history once a model call uses more than 80%
+of the model's context window. The window comes from the provider; for a model
+the provider does not know, Goose assumes 128,000 tokens, so a larger model
+compacts far too early. Set the real window with `context_limit` (CLI:
+`--context-limit`, NixOS: `contextLimit`):
+
+```toml
+[daemon]
+provider = "openai"
+model = "ergo"
+context_limit = 262144 # compacts above ~209,700 tokens
+# verifier_context_limit = 200000
+```
+
+`verifier_context_limit` applies to the verifier session. When it is unset the
+verifier uses `context_limit`, unless `verifier_model` names a different model,
+in which case the provider's value applies. The same two keys are accepted
+under `[review]` and `[issues.worker]`. Goose's `GOOSE_CONTEXT_LIMIT`
+environment variable is not read.
+
 ### 1. The Autonomous Security Daemon (Sync PR Mode)
 
 This is the primary use case. Run `fiach` as a background daemon that monitors multiple repositories. Out of the box, the daemon searches for **any open PR updated in the last 4 months**. 
@@ -895,6 +917,8 @@ The following options are available under `services.fiach`:
 | `notifyOnEmpty` | boolean | `false` | Whether to create PRs or comments even if no findings were found. |
 | `verifyFindings` | boolean | `true` | Run a verifier pass before disclosure when findings are present. |
 | `timeoutMins` | integer | `30` | Timeout in minutes for each review session. |
+| `contextLimit` | positive integer or null | `null` | Model context window in tokens; sessions compact above 80% of it. Unset: the provider's value, or 128000 for models it does not know. |
+| `verifierContextLimit` | positive integer or null | `null` | Verifier context window in tokens. Defaults to `contextLimit` unless `verifierModel` is set. |
 | `laneTimeoutMins` | positive integer or null | `null` | Timeout per lane attempt. A lane that times out is not replaced; a replacement after a session error or empty result gets the same allowance. Null preserves the derived default (one quarter of the phase timeout, capped at five minutes). |
 | `maxRetries` | integer | `3` | In-session provider retries: how often one agent session re-prompts after a transient model error. Distinct from `maxReviewRetries`. |
 | `maxReviewRetries` | unsigned integer | `5` | Whole-review retries per commit after a failed review attempt, with backoff. Failures while the provider circuit is open do not count. |

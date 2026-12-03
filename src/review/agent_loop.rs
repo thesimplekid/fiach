@@ -6,6 +6,7 @@
 
 use std::{
     collections::HashSet,
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -15,7 +16,10 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use goose::agents::{platform_extensions::PlatformExtension, tool_execution::ToolCallContext};
+use goose::{
+    agents::{platform_extensions::PlatformExtension, tool_execution::ToolCallContext},
+    model_config::model_config_from_user_config,
+};
 use goose_agent::{
     empty_response::{EMPTY_RESPONSE_MESSAGE, EmptyResponseOperation},
     events::AgentEvent,
@@ -72,6 +76,32 @@ pub(crate) struct LoopConfig {
     /// Ends a reply before the next model call once it holds, e.g. after an
     /// authoritative submission.
     pub stop_when: Option<StopCondition>,
+}
+
+/// Model settings for an agent session. `context_limit` is the context window
+/// in tokens that compaction measures against; `None` leaves it to the
+/// provider, which falls back to Goose's default for models it does not know.
+pub(crate) fn session_model_config(
+    provider: &str,
+    model: &str,
+    context_limit: Option<NonZeroUsize>,
+) -> Result<ModelConfig> {
+    Ok(model_config_from_user_config(provider, model)?
+        .with_context_limit(context_limit.map(NonZeroUsize::get)))
+}
+
+/// Context window for a verifier session: its own setting, or the finder's
+/// when the verifier runs the finder's model.
+pub(crate) fn verifier_context_limit(
+    verifier_limit: Option<NonZeroUsize>,
+    verifier_model: Option<&str>,
+    finder_limit: Option<NonZeroUsize>,
+) -> Option<NonZeroUsize> {
+    verifier_limit.or(if verifier_model.is_none() {
+        finder_limit
+    } else {
+        None
+    })
 }
 
 pub(crate) type StopCondition = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -779,7 +809,10 @@ impl Compaction {
         }
         let limit = self
             .provider
-            .get_context_limit(&self.model_config.model_name, None)
+            .get_context_limit(
+                &self.model_config.model_name,
+                self.model_config.context_limit,
+            )
             .await;
         limit > 0
             && tokens as f64 > limit as f64 * goose_context_management::DEFAULT_COMPACTION_THRESHOLD
@@ -1500,6 +1533,65 @@ mod tests {
         assert_eq!(agent.final_text(), "done");
         // The compaction call is billed like any other.
         assert_eq!(agent.usage().len(), 3);
+    }
+
+    /// Model calls made by a two-turn reply whose calls each report
+    /// `input_tokens`; a third call is the compaction summary.
+    async fn model_calls(input_tokens: i64, context_limit: Option<usize>) -> usize {
+        let provider = Scripted::reporting(
+            vec![
+                Ok(tool_call("call-1", "echo")),
+                Ok(Message::assistant().with_text("next")),
+                Ok(Message::assistant().with_text("done")),
+            ],
+            Some(input_tokens),
+        );
+        let agent = AgentLoop::new(
+            "test",
+            LoopConfig {
+                provider: provider.clone(),
+                model_config: ModelConfig::new("scripted").with_context_limit(context_limit),
+                system_prompt: "Policy.".into(),
+                tools: vec![Arc::new(Echo(Mutex::new(Vec::new())))],
+                max_turns: 10,
+                stop_when: None,
+            },
+        );
+        agent
+            .reply(
+                Message::user().with_text("go"),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        lock(&provider.calls).len()
+    }
+
+    #[tokio::test]
+    async fn a_configured_context_limit_sets_the_compaction_threshold() {
+        // Unset, an unknown model compacts above 80% of Goose's 128k default.
+        assert_eq!(model_calls(103_000, None).await, 3);
+        assert_eq!(model_calls(103_000, Some(262_144)).await, 2);
+        assert_eq!(model_calls(215_000, Some(262_144)).await, 3);
+    }
+
+    #[test]
+    fn verifier_inherits_the_finder_limit_only_for_the_finder_model() {
+        let limit = |tokens| NonZeroUsize::new(tokens);
+        assert_eq!(verifier_context_limit(None, None, limit(1000)), limit(1000));
+        assert_eq!(
+            verifier_context_limit(None, Some("other"), limit(1000)),
+            None
+        );
+        assert_eq!(
+            verifier_context_limit(limit(500), Some("other"), limit(1000)),
+            limit(500)
+        );
+        assert_eq!(
+            verifier_context_limit(limit(500), None, limit(1000)),
+            limit(500)
+        );
     }
 
     #[tokio::test]
