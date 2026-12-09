@@ -146,6 +146,7 @@
                       reviewLanes = [ "wallet-ffi" "security" ];
                       reviewLaneConditions.wallet-ffi = "Run for wallet API changes.";
                       triggerMention = "fiach-bot";
+                      triggerReviewRequest = "fiach-bot";
                       allowedMentionUsers = [ "lead-maintainer" ];
                       buzz = {
                         enable = true;
@@ -260,6 +261,7 @@
               grep -F '[daemon.review_lane_conditions]' "$config_path" >/dev/null
               grep -F 'wallet-ffi = "Run for wallet API changes."' "$config_path" >/dev/null
               grep -F 'trigger_mention = "fiach-bot"' "$config_path" >/dev/null
+              grep -F 'trigger_review_request = "fiach-bot"' "$config_path" >/dev/null
               grep -F 'allowed_mention_users = ["lead-maintainer"]' "$config_path" >/dev/null
 
               touch "$out"
@@ -393,11 +395,26 @@
               type = lib.types.nullOr lib.types.str;
               default = null;
               description = ''
-                GitHub username whose @-mention triggers a review (e.g. "fiach-bot").
+                Username whose @-mention triggers a review (e.g. "fiach-bot").
                 When set, the daemon only reviews PRs after this account has been
-                mentioned in the PR body, a comment, or a review; each mention
-                triggers one review and a new mention is needed to re-review.
-                When null, every discovered PR is reviewed.
+                mentioned in the PR body, a comment, or a review (or requested as a
+                reviewer when triggerReviewRequest is also set); each trigger runs
+                one review and a new mention or review request is needed to re-review.
+                When both triggerMention and triggerReviewRequest are null, every
+                discovered PR is reviewed.
+              '';
+            };
+
+            triggerReviewRequest = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = ''
+                Username whose PR review request triggers a review on GitHub or
+                Forgejo (e.g. "fiach-bot"). When set, the daemon only reviews PRs
+                where this account is requested as a reviewer (or @-mentioned when
+                triggerMention is also set). Re-requesting a review triggers a
+                re-review. Combine with reviewVerdicts = true and
+                notifyOnEmpty = true in pr-comment mode to approve clean PRs.
               '';
             };
 
@@ -405,9 +422,10 @@
               type = lib.types.listOf lib.types.str;
               default = [ ];
               description = ''
-                GitHub usernames whose mentions of services.fiach.triggerMention
-                count as a review trigger. When empty, mentions from commenters
-                matching services.fiach.allowedAuthorAssociations count instead.
+                Usernames whose mentions of services.fiach.triggerMention or review
+                requests for services.fiach.triggerReviewRequest count as a review
+                trigger. When empty, users matching
+                services.fiach.allowedAuthorAssociations count instead.
               '';
             };
 
@@ -1050,6 +1068,8 @@
                         with_skill = cfg.withSkill;
                       } // lib.optionalAttrs (cfg.triggerMention != null) {
                         trigger_mention = cfg.triggerMention;
+                      } // lib.optionalAttrs (cfg.triggerReviewRequest != null) {
+                        trigger_review_request = cfg.triggerReviewRequest;
                       } // lib.optionalAttrs (cfg.allowedMentionUsers != [ ]) {
                         allowed_mention_users = cfg.allowedMentionUsers;
                       } // lib.optionalAttrs (cfg.syncRepo != null) {

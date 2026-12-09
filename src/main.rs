@@ -479,12 +479,20 @@ enum Commands {
         filter_by_updated: Option<bool>,
 
         /// Username whose @-mention triggers a review (e.g. "fiach-bot").
-        /// When set, the daemon only picks up PRs where this user is mentioned.
+        /// When set, the daemon only picks up PRs where this user is mentioned
+        /// (or requested for review when --trigger-review-request is also set).
         #[arg(long)]
         trigger_mention: Option<String>,
 
+        /// Username whose PR review request triggers a review (e.g. "fiach-bot").
+        /// When set, the daemon only picks up PRs where this user is requested
+        /// as a reviewer (or @-mentioned when --trigger-mention is also set).
+        #[arg(long)]
+        trigger_review_request: Option<String>,
+
         /// Comma-separated usernames allowed to trigger reviews by mentioning
-        /// the trigger account. Defaults to commenters matching --allowed-author-associations.
+        /// or requesting a review from the trigger account. Defaults to users
+        /// matching --allowed-author-associations.
         #[arg(long)]
         allowed_mention_users: Option<String>,
 
@@ -817,6 +825,7 @@ async fn main() -> Result<()> {
             updated_within_days,
             filter_by_updated,
             trigger_mention,
+            trigger_review_request,
             allowed_mention_users,
             pr_limit,
             sandbox_rootfs,
@@ -903,6 +912,10 @@ async fn main() -> Result<()> {
                 .or(daemon_cfg.trigger_mention)
                 .map(|s| s.trim().trim_start_matches('@').to_string())
                 .filter(|s| !s.is_empty());
+            let trigger_review_request = trigger_review_request
+                .or(daemon_cfg.trigger_review_request)
+                .map(|s| s.trim().trim_start_matches('@').to_string())
+                .filter(|s| !s.is_empty());
             let allowed_mention_users = allowed_mention_users
                 .map(|s| {
                     s.split(',')
@@ -946,6 +959,7 @@ async fn main() -> Result<()> {
                 allowed_author_associations = ?allowed_author_associations,
                 max_workers = max_workers,
                 trigger_mention = ?trigger_mention,
+                trigger_review_request = ?trigger_review_request,
                 allowed_mention_users = ?allowed_mention_users,
                 "Starting fiach daemon"
             );
@@ -1017,6 +1031,7 @@ async fn main() -> Result<()> {
                     .or(daemon_cfg.filter_by_updated)
                     .unwrap_or(true),
                 trigger_mention,
+                trigger_review_request,
                 allowed_mention_users,
                 pr_limit: pr_limit.or(daemon_cfg.pr_limit).unwrap_or(1000),
                 sandbox_rootfs: sandbox_rootfs.or(daemon_cfg.sandbox_rootfs),

@@ -37,6 +37,20 @@ pub struct ReviewComment {
     pub author_association: Option<String>,
 }
 
+/// A pull-request review request event for a specific reviewer.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ReviewRequestEvent {
+    /// Login of the user who requested the review.
+    pub requester: String,
+    /// Forge author association of the requester (e.g. OWNER, COLLABORATOR).
+    #[serde(default)]
+    pub requester_association: String,
+    /// Login of the requested reviewer.
+    pub reviewer: String,
+    /// RFC 3339 timestamp of when the review was requested.
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveryRequest<'a> {
     pub repository: &'a str,
@@ -243,6 +257,17 @@ impl Client {
         match self {
             Self::GitHub(client) => client.author_associations(repo, numbers).await,
             Self::Forgejo(client) => client.author_associations(numbers).await,
+        }
+    }
+
+    pub async fn review_request_events(
+        &self,
+        repo: &str,
+        pr: u64,
+    ) -> Result<Vec<ReviewRequestEvent>> {
+        match self {
+            Self::GitHub(client) => client.review_request_events(repo, pr).await,
+            Self::Forgejo(client) => client.review_request_events(pr).await,
         }
     }
 

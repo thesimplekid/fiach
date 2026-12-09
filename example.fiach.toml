@@ -13,7 +13,8 @@ pr_state = ["open", "merged"] # Options: "open", "merged", "closed", "all" (can 
 # filter_by_updated = false # Omit the updated:>= filter; default is true
 # updated_within_days = 120 # Used only when filter_by_updated = true
 # trigger_mention = "fiach-bot" # Only review PRs after this user is @-mentioned; each mention triggers one review, re-mention to re-review
-# allowed_mention_users = ["lead-maintainer"] # Usernames whose mentions count; defaults to commenters matching allowed_author_associations
+# trigger_review_request = "fiach-bot" # Only review PRs where this user is requested as a reviewer (GitHub & Forgejo); re-request to re-review. Can be used alone or alongside trigger_mention.
+# allowed_mention_users = ["lead-maintainer"] # Usernames whose mentions or review requests count; defaults to users matching allowed_author_associations
 skip_prs = ["1870"] # Skip specific PR numbers globally or per repo
 allowed_author_associations = ["COLLABORATOR", "CONTRIBUTOR", "MEMBER", "OWNER"]
 max_workers = 1 # Shared polling/manual worker limit; queue capacity is max(2 * max_workers, 16); 0 means unlimited

@@ -169,6 +169,7 @@ pub struct DaemonParams {
     pub updated_within_days: u32,
     pub filter_by_updated: bool,
     pub trigger_mention: Option<String>,
+    pub trigger_review_request: Option<String>,
     pub allowed_mention_users: Vec<String>,
     pub pr_limit: u32,
     pub sandbox_rootfs: Option<PathBuf>,
@@ -662,12 +663,12 @@ fn output_path_for_review(
     out_dir.map(|dir| dir.join(out_file_name))
 }
 
-fn pr_search_query(
+fn pr_search_query_with_trigger(
     state: &str,
     filter_by_updated: bool,
     updated_within_days: u32,
     drafts: Option<bool>,
-    trigger_mention: Option<&str>,
+    trigger_qualifier: Option<(&str, &str)>,
 ) -> String {
     let mut parts = Vec::new();
 
@@ -691,11 +692,67 @@ fn pr_search_query(
         parts.push("draft:false".to_string());
     }
 
-    if let Some(mention) = trigger_mention {
-        parts.push(format!("mentions:{}", mention.trim_start_matches('@')));
+    if let Some((qualifier, user)) = trigger_qualifier {
+        parts.push(format!("{qualifier}:{}", user.trim_start_matches('@')));
     }
 
     parts.join(" ")
+}
+
+#[cfg(test)]
+fn pr_search_query(
+    state: &str,
+    filter_by_updated: bool,
+    updated_within_days: u32,
+    drafts: Option<bool>,
+    trigger_mention: Option<&str>,
+) -> String {
+    pr_search_query_with_trigger(
+        state,
+        filter_by_updated,
+        updated_within_days,
+        drafts,
+        trigger_mention.map(|user| ("mentions", user)),
+    )
+}
+
+fn pr_search_queries(
+    state: &str,
+    filter_by_updated: bool,
+    updated_within_days: u32,
+    drafts: Option<bool>,
+    trigger_mention: Option<&str>,
+    trigger_review_request: Option<&str>,
+) -> Vec<String> {
+    let mut queries = Vec::new();
+    if let Some(mention) = trigger_mention {
+        queries.push(pr_search_query_with_trigger(
+            state,
+            filter_by_updated,
+            updated_within_days,
+            drafts,
+            Some(("mentions", mention)),
+        ));
+    }
+    if let Some(reviewer) = trigger_review_request {
+        queries.push(pr_search_query_with_trigger(
+            state,
+            filter_by_updated,
+            updated_within_days,
+            drafts,
+            Some(("user-review-requested", reviewer)),
+        ));
+    }
+    if queries.is_empty() {
+        queries.push(pr_search_query_with_trigger(
+            state,
+            filter_by_updated,
+            updated_within_days,
+            drafts,
+            None,
+        ));
+    }
+    queries
 }
 
 fn pr_list_state_arg(state: &str) -> String {
@@ -744,6 +801,15 @@ async fn fetch_pr_mention_details(repo: &str, pr_number: u64) -> Result<PrMentio
         .discussion(repo, pr_number)
         .await?;
     serde_json::from_value(value).context("Failed to parse PR mention details")
+}
+
+async fn fetch_pr_review_request_events(
+    repo: &str,
+    pr_number: u64,
+) -> Result<Vec<crate::forge::ReviewRequestEvent>> {
+    crate::forge::client(repo)?
+        .review_request_events(repo, pr_number)
+        .await
 }
 
 pub(crate) fn mention_matches(text: &str, username: &str) -> bool {
@@ -862,6 +928,55 @@ fn latest_valid_mention(
     }
 
     latest
+}
+
+/// Newest active review request for the trigger account by an allowlisted user.
+fn latest_valid_review_request(
+    events: &[crate::forge::ReviewRequestEvent],
+    reviewer_user: &str,
+    allowed_users: &[String],
+    allowed_associations: &[String],
+) -> Option<ValidMention> {
+    let target = reviewer_user.trim_start_matches('@');
+    let mut latest: Option<ValidMention> = None;
+
+    for event in events {
+        if !event.reviewer.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        let Some(timestamp) = parse_rfc3339_unix(&event.created_at) else {
+            continue;
+        };
+        if is_allowed_mentioner(
+            &event.requester,
+            &event.requester_association,
+            allowed_users,
+            allowed_associations,
+        ) && latest
+            .as_ref()
+            .is_none_or(|current| timestamp > current.timestamp)
+        {
+            latest = Some(ValidMention {
+                timestamp,
+                subject_node_id: None,
+            });
+        }
+    }
+
+    latest
+}
+
+fn newest_trigger(a: Option<ValidMention>, b: Option<ValidMention>) -> Option<ValidMention> {
+    match (a, b) {
+        (Some(first), Some(second)) => Some(if second.timestamp > first.timestamp {
+            second
+        } else {
+            first
+        }),
+        (Some(first), None) => Some(first),
+        (None, Some(second)) => Some(second),
+        (None, None) => None,
+    }
 }
 
 /// Trusted mentions override the automatic backport exclusion. Freshness is
@@ -1040,62 +1155,78 @@ pub async fn run_daemon(
                     break;
                 }
 
-                let search_query = pr_search_query(
+                let search_queries = pr_search_queries(
                     state,
                     params.filter_by_updated,
                     params.updated_within_days,
                     params.drafts,
                     params.trigger_mention.as_deref(),
+                    params.trigger_review_request.as_deref(),
                 );
 
                 let list_state = pr_list_state_arg(state);
-                match forge
-                    .adapter()
-                    .discover(DiscoveryRequest {
-                        repository: repo,
-                        state: &list_state,
-                        search: &search_query,
-                        limit: params.pr_limit,
-                    })
-                    .await
-                {
-                    Ok(mut prs) => {
-                        if let Err(e) = populate_author_associations(repo, &mut prs).await {
-                            tracing::error!(
-                                repo = %repo,
-                                state = %state,
-                                error = %e,
-                                "Failed to fetch PR author associations"
-                            );
-                            continue;
-                        }
-
-                        tracing::info!("Found {} recent {} PRs for {}", prs.len(), state, repo);
-
-                        let jobs = review_jobs(
-                            &params.personas,
-                            &prs,
-                            params.personas.len() > 1 || params.buzz_config.is_some(),
-                        );
-                        tracing::info!(
-                            repo = %repo,
-                            state = %state,
-                            max_workers = params.max_workers,
-                            personas = params.personas.len(),
-                            "Collecting discovered review jobs"
-                        );
-                        for job in jobs {
-                            if cancel_token.is_cancelled() {
-                                break;
+                let mut prs = Vec::new();
+                let mut seen_prs = HashSet::new();
+                let mut any_succeeded = false;
+                for search_query in &search_queries {
+                    match forge
+                        .adapter()
+                        .discover(DiscoveryRequest {
+                            repository: repo,
+                            state: &list_state,
+                            search: search_query,
+                            limit: params.pr_limit,
+                        })
+                        .await
+                    {
+                        Ok(discovered) => {
+                            any_succeeded = true;
+                            for pr in discovered {
+                                if seen_prs.insert(pr.number) {
+                                    prs.push(pr);
+                                }
                             }
-                            let eligibility =
-                                check_eligibility(&params, repo, &job, ReviewOrigin::Poll).await;
-                            discoveries.add(repo, job, eligibility.map(|(decision, _)| decision));
+                        }
+                        Err(error) => {
+                            tracing::error!(repo = %repo, state = %state, error = %error, "Failed to discover PRs");
                         }
                     }
-                    Err(error) => {
-                        tracing::error!(repo = %repo, state = %state, error = %error, "Failed to discover PRs");
+                }
+                if !any_succeeded {
+                    continue;
+                }
+
+                if let Err(e) = populate_author_associations(repo, &mut prs).await {
+                    tracing::error!(
+                        repo = %repo,
+                        state = %state,
+                        error = %e,
+                        "Failed to fetch PR author associations"
+                    );
+                    continue;
+                }
+
+                tracing::info!("Found {} recent {} PRs for {}", prs.len(), state, repo);
+
+                let jobs = review_jobs(
+                    &params.personas,
+                    &prs,
+                    params.personas.len() > 1 || params.buzz_config.is_some(),
+                );
+                tracing::info!(
+                    repo = %repo,
+                    state = %state,
+                    max_workers = params.max_workers,
+                    personas = params.personas.len(),
+                    "Collecting discovered review jobs"
+                );
+                for job in jobs {
+                    if cancel_token.is_cancelled() {
+                        break;
                     }
+                    let eligibility =
+                        check_eligibility(&params, repo, &job, ReviewOrigin::Poll).await;
+                    discoveries.add(repo, job, eligibility.map(|(decision, _)| decision));
                 }
             }
         }
@@ -1217,12 +1348,19 @@ async fn check_eligibility(
     } else {
         None
     };
+    let review_request_user = if origin == ReviewOrigin::Poll {
+        params.trigger_review_request.as_deref()
+    } else {
+        None
+    };
+    let has_trigger = mention_user.is_some() || review_request_user.is_some();
 
-    // In mention-trigger mode the mentioner carries the trust, so the PR
-    // author gate only applies when no mention trigger is in effect. This
-    // lets a maintainer summon a review on e.g. a first-time contributor's PR.
+    // In trigger mode (mention or review request), the mentioner or requester
+    // carries the trust, so the PR author gate only applies when no trigger is
+    // in effect. This lets a maintainer summon a review on e.g. a first-time
+    // contributor's PR.
     if origin != ReviewOrigin::Generated
-        && mention_user.is_none()
+        && !has_trigger
         && !is_allowed_author_association(
             &pr.author_association,
             &params.allowed_author_associations,
@@ -1238,7 +1376,7 @@ async fn check_eligibility(
         return Err(PrProcessStatus::Skipped);
     }
 
-    let mention = if let Some(mention_user) = mention_user {
+    let mention_trigger = if let Some(mention_user) = mention_user {
         let details = match fetch_pr_mention_details(repo, pr.number).await {
             Ok(details) => details,
             Err(e) => {
@@ -1255,25 +1393,55 @@ async fn check_eligibility(
             }
         };
 
-        let Some(mention) = latest_valid_mention(
+        latest_valid_mention(
             &details,
             &pr.author_association,
             mention_user,
             &params.allowed_mention_users,
             &params.allowed_author_associations,
-        ) else {
-            tracing::info!(
-                repo = %repo,
-                pr = pr.number,
-                mention_user = %mention_user,
-                "Skipping PR because no allowlisted user has mentioned the trigger account"
-            );
-            return Err(PrProcessStatus::Skipped);
-        };
-        Some(mention)
+        )
     } else {
         None
     };
+
+    let review_request_trigger = if let Some(review_request_user) = review_request_user {
+        let events = match fetch_pr_review_request_events(repo, pr.number).await {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::error!(
+                    repo = %repo,
+                    pr = pr.number,
+                    error = %e,
+                    "Failed to fetch PR review request events"
+                );
+                return Err(PrProcessStatus::Failed(ExecutionFailure::classify(
+                    "discovery",
+                    &e,
+                )));
+            }
+        };
+
+        latest_valid_review_request(
+            &events,
+            review_request_user,
+            &params.allowed_mention_users,
+            &params.allowed_author_associations,
+        )
+    } else {
+        None
+    };
+
+    let mention = newest_trigger(mention_trigger, review_request_trigger);
+    if has_trigger && mention.is_none() {
+        tracing::info!(
+            repo = %repo,
+            pr = pr.number,
+            mention_user = ?mention_user,
+            review_request_user = ?review_request_user,
+            "Skipping PR because no allowlisted user has triggered a review"
+        );
+        return Err(PrProcessStatus::Skipped);
+    }
     if origin != ReviewOrigin::Generated && should_skip_backport(pr, mention.as_ref()) {
         tracing::info!(
             repo = %repo,
@@ -3426,6 +3594,125 @@ mod tests {
         assert_eq!(
             pr_search_query("all", false, 120, None, Some("@fiach-bot")),
             "mentions:fiach-bot"
+        );
+    }
+
+    #[test]
+    fn pr_search_queries_supports_mention_review_request_and_both() {
+        assert_eq!(
+            pr_search_queries("open", false, 120, None, None, None),
+            vec!["state:open"]
+        );
+        assert_eq!(
+            pr_search_queries("open", false, 120, None, None, Some("@fiach-bot")),
+            vec!["state:open user-review-requested:fiach-bot"]
+        );
+        assert_eq!(
+            pr_search_queries(
+                "open",
+                false,
+                120,
+                Some(false),
+                Some("fiach-bot"),
+                Some("fiach-bot")
+            ),
+            vec![
+                "state:open draft:false mentions:fiach-bot",
+                "state:open draft:false user-review-requested:fiach-bot",
+            ]
+        );
+    }
+
+    #[test]
+    fn latest_valid_review_request_respects_allowlist_and_picks_newest() {
+        let events = vec![
+            crate::forge::ReviewRequestEvent {
+                requester: "outsider".to_string(),
+                requester_association: "NONE".to_string(),
+                reviewer: "fiach-bot".to_string(),
+                created_at: "2026-01-04T00:00:00Z".to_string(),
+            },
+            crate::forge::ReviewRequestEvent {
+                requester: "maintainer".to_string(),
+                requester_association: "COLLABORATOR".to_string(),
+                reviewer: "other-bot".to_string(),
+                created_at: "2026-01-03T00:00:00Z".to_string(),
+            },
+            crate::forge::ReviewRequestEvent {
+                requester: "maintainer".to_string(),
+                requester_association: "COLLABORATOR".to_string(),
+                reviewer: "fiach-bot".to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            crate::forge::ReviewRequestEvent {
+                requester: "owner".to_string(),
+                requester_association: "OWNER".to_string(),
+                reviewer: "FIACH-BOT".to_string(),
+                created_at: "2026-01-02T00:00:00Z".to_string(),
+            },
+        ];
+        let associations = vec!["COLLABORATOR".to_string(), "OWNER".to_string()];
+
+        let trigger =
+            latest_valid_review_request(&events, "@fiach-bot", &[], &associations).unwrap();
+        assert_eq!(
+            Some(trigger.timestamp),
+            parse_rfc3339_unix("2026-01-02T00:00:00Z")
+        );
+        assert_eq!(trigger.subject_node_id, None);
+
+        // Explicit user allowlist takes precedence over associations.
+        let trigger = latest_valid_review_request(
+            &events,
+            "fiach-bot",
+            &["maintainer".to_string()],
+            &associations,
+        )
+        .unwrap();
+        assert_eq!(
+            Some(trigger.timestamp),
+            parse_rfc3339_unix("2026-01-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn newest_trigger_prefers_later_timestamp() {
+        let older = ValidMention {
+            timestamp: 100,
+            subject_node_id: Some("IC_1".to_string()),
+        };
+        let newer = ValidMention {
+            timestamp: 200,
+            subject_node_id: None,
+        };
+        assert_eq!(
+            newest_trigger(
+                Some(ValidMention {
+                    timestamp: older.timestamp,
+                    subject_node_id: older.subject_node_id.clone(),
+                }),
+                Some(ValidMention {
+                    timestamp: newer.timestamp,
+                    subject_node_id: newer.subject_node_id.clone(),
+                }),
+            ),
+            Some(newer)
+        );
+        assert_eq!(
+            newest_trigger(
+                Some(ValidMention {
+                    timestamp: 200,
+                    subject_node_id: Some("IC_1".to_string()),
+                }),
+                Some(ValidMention {
+                    timestamp: 200,
+                    subject_node_id: None,
+                }),
+            ),
+            Some(ValidMention {
+                timestamp: 200,
+                subject_node_id: Some("IC_1".to_string()),
+            })
         );
     }
 

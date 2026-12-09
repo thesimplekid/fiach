@@ -94,6 +94,7 @@ pub struct DaemonConfig {
     pub updated_within_days: Option<u32>,
     pub filter_by_updated: Option<bool>,
     pub trigger_mention: Option<String>,
+    pub trigger_review_request: Option<String>,
     pub allowed_mention_users: Option<Vec<String>>,
     pub pr_limit: Option<u32>,
     pub buzz: Option<BuzzConfig>,
