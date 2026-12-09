@@ -51,7 +51,7 @@ const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 /// Extra bytes read past the kept excerpt, so a secret that straddles its end
 /// is still recognized and redacted rather than leaving a prefix behind.
 const ERROR_BODY_REDACTION_MARGIN: usize = 1024;
-/// Goose's pinned Anthropic API version.
+/// oi-kit's pinned Anthropic API version.
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -105,7 +105,7 @@ impl Provider {
         Provider::ChatGptCodex,
     ];
 
-    /// Parses a Goose provider name.
+    /// Parses an oi-kit provider name.
     pub fn from_name(name: &str) -> Result<Self> {
         Self::ALL
             .into_iter()
@@ -113,7 +113,7 @@ impl Provider {
             .with_context(|| format!("Provider {name} is not supported by the model broker"))
     }
 
-    /// The broker route for a Goose provider name, or `None` for providers
+    /// The broker route for an oi-kit provider name, or `None` for providers
     /// the broker does not cover, such as keyless local models, which then
     /// run without a broker as before.
     pub fn supported(name: &str) -> Option<Self> {
@@ -175,7 +175,7 @@ impl Provider {
         }
     }
 
-    /// The exact endpoints Goose and Jev use. Anything else is refused.
+    /// The exact endpoints oi-kit and Jev use. Anything else is refused.
     fn endpoint(self, method: &Method, path: &str) -> Option<ModelLocation> {
         let post = method == Method::POST;
         let get = method == Method::GET;
@@ -3130,7 +3130,7 @@ mod tests {
 
     #[tokio::test]
     async fn sandboxed_chatgpt_provider_completes_through_the_broker() {
-        use goose_providers::{
+        use oi_kit_providers::{
             base::Provider as _, conversation::message::Message, model::ModelConfig,
         };
 

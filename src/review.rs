@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use goose::model_config::model_config_from_user_config;
-use goose_providers::{
+use oi_kit_providers::{
     canonical::maybe_get_canonical_model,
     conversation::{message::Message, token_usage::ProviderUsage},
 };
@@ -384,7 +384,7 @@ pub struct ReviewParams {
     pub pr_number: u64,
     /// Model identifier for the configured provider.
     pub model: String,
-    /// Goose provider name (e.g., openrouter, anthropic, openai, google).
+    /// oi-kit provider name (e.g., openrouter, anthropic, openai, google).
     pub provider: String,
     /// Optional model override for the verifier pass.
     pub verifier_model: Option<String>,
@@ -400,8 +400,8 @@ pub struct ReviewParams {
     pub skill: Option<String>,
     /// Path to the persona file or builtin
     pub persona: crate::persona::PersonaSource,
-    /// Focused review lanes to run as Goose delegate subagents before the
-    /// parent finder submits the combined structured result.
+    /// Focused review lanes to run as inspection-only oi-kit sessions before the
+    /// coordinator submits the combined structured result.
     pub review_lanes: Vec<String>,
     /// Optional user-provided focus prompts keyed by lane name.
     pub review_lane_prompts: HashMap<String, String>,
@@ -1239,7 +1239,7 @@ pub async fn run_review(
                     );
 
                     let discovery_message =
-                        goose_providers::conversation::message::Message::user().with_text(&prompt);
+                        oi_kit_providers::conversation::message::Message::user().with_text(&prompt);
 
                     // Call the LLM to pick the skill
                     match provider
@@ -3473,7 +3473,7 @@ Reviewed the PR and found no vulnerabilities.
 
     #[test]
     fn usage_snapshot_sums_calls_and_normalizes_values() {
-        use goose_providers::conversation::token_usage::Usage;
+        use oi_kit_providers::conversation::token_usage::Usage;
 
         let usage = [
             ProviderUsage::new(
@@ -3497,7 +3497,7 @@ Reviewed the PR and found no vulnerabilities.
 
     #[test]
     fn usage_cost_sums_reported_charges_and_falls_back_per_call() {
-        use goose_providers::conversation::token_usage::{CostSource, Usage};
+        use oi_kit_providers::conversation::token_usage::{CostSource, Usage};
 
         let reported = ProviderUsage::new(
             "unknown".into(),
@@ -3535,7 +3535,7 @@ Reviewed the PR and found no vulnerabilities.
 
     #[test]
     fn skill_selection_cost_prefers_charge_and_falls_back_to_prices() {
-        use goose_providers::conversation::token_usage::{CostSource, ProviderUsage, Usage};
+        use oi_kit_providers::conversation::token_usage::{CostSource, ProviderUsage, Usage};
 
         let mut usage = ProviderUsage::new(
             "unknown".to_string(),
@@ -3825,7 +3825,7 @@ Reviewed the PR and found no vulnerabilities.
         client: &ReportingClient,
         message: Message,
     ) -> CallToolResult {
-        let goose_providers::conversation::message::MessageContent::ToolRequest(request) =
+        let oi_kit_providers::conversation::message::MessageContent::ToolRequest(request) =
             &message.content[0]
         else {
             panic!("expected tool request");
@@ -4244,7 +4244,7 @@ Reviewed the PR and found no vulnerabilities.
     #[tokio::test]
     async fn duplicate_continuation_only_reaches_duplicate_decisions() {
         use crate::review::agent_loop::testing::Scripted;
-        use goose_providers::model::ModelConfig;
+        use oi_kit_providers::model::ModelConfig;
 
         let workspace = tempfile::tempdir().unwrap();
         let mut artifact = ReportingArtifact::default();

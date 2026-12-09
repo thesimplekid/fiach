@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use goose_providers::decision::{DecisionAnswer, DecisionQuestion, DecisionResponse};
+use oi_kit_providers::decision::{DecisionAnswer, DecisionQuestion, DecisionResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 

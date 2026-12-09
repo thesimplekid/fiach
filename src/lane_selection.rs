@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use goose_providers::decision::{DecisionAnswer as Answer, DecisionResponse};
+use oi_kit_providers::decision::{DecisionAnswer as Answer, DecisionResponse};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 

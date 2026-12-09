@@ -2,7 +2,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use goose_providers::decision::DecisionResponse;
+use oi_kit_providers::decision::DecisionResponse;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -143,7 +143,7 @@ fn answers(response: DecisionResponse, count: usize) -> Result<Vec<Answer>> {
         .collect()
 }
 
-/// Unresolved findings are deliberately absent: the caller sends them to Goose.
+/// Unresolved findings are deliberately absent: the caller sends them to the coordinator.
 pub(crate) async fn evaluate(
     findings: &[AcceptedFinding],
     comments: &[ExistingPrComment],

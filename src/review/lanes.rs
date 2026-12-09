@@ -12,7 +12,7 @@ use std::{
 };
 
 use futures::future::join_all;
-use goose_providers::{
+use oi_kit_providers::{
     base::Provider,
     conversation::message::{Message, MessageErrorKind},
     model::ModelConfig,
@@ -346,7 +346,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use goose_providers::{base::MessageStream, errors::ProviderError};
+    use oi_kit_providers::{base::MessageStream, errors::ProviderError};
     use rmcp::model::Tool;
 
     use super::*;
@@ -430,7 +430,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_result_is_replaced_once_then_incomplete() {
         let workspace = tempfile::tempdir().unwrap();
-        // Thinking-only replies are not empty responses to the GDK, but leave
+        // Thinking-only replies are not empty responses to oi-kit, but leave
         // no final text: an empty result.
         let thinking = || Ok(Message::assistant().with_thinking("considering", "signature"));
         let provider = Scripted::new(vec![

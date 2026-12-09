@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use goose::agents::platform_extensions::developer::DeveloperClient;
-use goose_providers::conversation::message::Message;
+use oi_kit_providers::conversation::message::Message;
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, sync::Mutex};
 use tokio_util::sync::CancellationToken;
@@ -991,7 +991,7 @@ mod tests {
             "issue-code",
             LoopConfig {
                 provider,
-                model_config: goose_providers::model::ModelConfig::new("scripted"),
+                model_config: oi_kit_providers::model::ModelConfig::new("scripted"),
                 system_prompt: CODER.into(),
                 tools: vec![Arc::new(client)],
                 max_turns: 10,
@@ -1002,7 +1002,7 @@ mod tests {
 
     #[tokio::test]
     async fn text_is_not_a_submission_but_an_accepted_report_is_final() {
-        use goose_providers::errors::ProviderError;
+        use oi_kit_providers::errors::ProviderError;
         use rmcp::model::CallToolRequestParams;
 
         for status in ["needs_review", "candidate"] {

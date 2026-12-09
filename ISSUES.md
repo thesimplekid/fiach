@@ -266,7 +266,7 @@ comments. Use a dedicated bot account.
 
 ## Automatic fixes
 
-The host clones the default branch before starting an isolated Goose coding
+The host clones the default branch before starting an isolated oi-kit coding
 session. The agent must either explain what information/decision is missing, or
 return a patch, separate regression-test paths, and a reproduction command.
 For toolchain updates (`fix_kind = "maintenance"`), the host permits only scoped
@@ -280,7 +280,7 @@ paths (hidden top-level paths, Git metadata, agent instructions, and Cargo.lock)
 
 Two fresh containers run the identical regression command: first on the original
 code with only regression tests applied (must fail), then on the complete patch
-(must pass). A separate Goose session inspects the patch and check evidence and
+(must pass). A separate oi-kit session inspects the patch and check evidence and
 must approve it. A regression requiring tests and production changes in the same
 file needs a maintainer for this first version. Additional build/test tools must
 be present in the rootfs; unavailable dependencies stop verification.

@@ -5,8 +5,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use goose_providers::decision::DecisionResponse;
 use nostr::hashes::{Hash, sha256};
+use oi_kit_providers::decision::DecisionResponse;
 use redb::{
     Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, TableDefinition, TableHandle,
 };

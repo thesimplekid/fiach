@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
-use goose_providers::decision::{
+use oi_kit_providers::decision::{
     DecisionAnswer as Answer, DecisionQuestion as Question, DecisionResponse,
 };
 use serde_json::{Value, json};
@@ -62,7 +62,7 @@ impl<'a> Triage<'a> {
         questions: HashMap<String, Question>,
     ) -> Result<DecisionResponse> {
         normalize_state(&mut state);
-        // GDK questions contain HashMaps too; sort nested criteria as well as IDs.
+        // oi-kit questions contain HashMaps too; sort nested criteria as well as IDs.
         let mut ordered = serde_json::to_value(&questions)?;
         ordered.sort_all_objects();
         let key = digest(&(

@@ -1,4 +1,4 @@
-//! Fiach's agent loop, assembled from GDK operations.
+//! Fiach's agent loop, assembled from oi-kit operations.
 //!
 //! The host owns every tool: they run in this process, see host state directly,
 //! and are never resolved from persisted extension configuration. The session
@@ -20,7 +20,7 @@ use goose::{
     agents::{platform_extensions::PlatformExtension, tool_execution::ToolCallContext},
     model_config::model_config_from_user_config,
 };
-use goose_agent::{
+use oi_kit_agent::{
     empty_response::{EMPTY_RESPONSE_MESSAGE, EmptyResponseOperation},
     events::AgentEvent,
     inference::{InferenceEffect, InferenceRunner},
@@ -31,7 +31,7 @@ use goose_agent::{
     },
     tool::{ToolOperation, ToolProvider},
 };
-use goose_providers::{
+use oi_kit_providers::{
     base::Provider,
     conversation::{
         Conversation, EffectiveRole,
@@ -80,7 +80,7 @@ pub(crate) struct LoopConfig {
 
 /// Model settings for an agent session. `context_limit` is the context window
 /// in tokens that compaction measures against; `None` leaves it to the
-/// provider, which falls back to Goose's default for models it does not know.
+/// provider, which falls back to oi-kit's default for models it does not know.
 pub(crate) fn session_model_config(
     provider: &str,
     model: &str,
@@ -316,7 +316,7 @@ impl AgentLoop {
         result?;
 
         let mut conversation = lock(&self.conversation);
-        // GDK recovery emits a fallback after exhausting empty-response retries.
+        // oi-kit recovery emits a fallback after exhausting empty-response retries.
         // Treat that fallback as a transient failure, not a result.
         if conversation.last().is_some_and(is_empty_response_marker) {
             conversation.pop();
@@ -768,7 +768,7 @@ fn render_content(content: &MessageContent) -> String {
     }
 }
 
-/// Ends the reply when the model's response stayed empty after the GDK's own
+/// Ends the reply when the model's response stayed empty after oi-kit's own
 /// retries. Without this, inference would run again immediately.
 fn is_empty_response_marker(message: &Message) -> bool {
     message.role == rmcp::model::Role::Assistant
@@ -829,7 +829,8 @@ impl Compaction {
             )
             .await;
         limit > 0
-            && tokens as f64 > limit as f64 * goose_context_management::DEFAULT_COMPACTION_THRESHOLD
+            && tokens as f64
+                > limit as f64 * oi_kit_context_management::DEFAULT_COMPACTION_THRESHOLD
     }
 }
 
@@ -872,7 +873,7 @@ impl Operation<LoopSession, LoopEffect> for Compaction {
             context_tokens = self.context_tokens.load(Ordering::SeqCst),
             "Compacting agent conversation"
         );
-        let model = goose_context_management::ProviderModel::new(
+        let model = oi_kit_context_management::ProviderModel::new(
             self.provider.clone(),
             self.model_config.clone(),
         );
@@ -882,10 +883,10 @@ impl Operation<LoopSession, LoopEffect> for Compaction {
             .filter(|message| message.is_agent_visible())
             .map(Message::agent_visible_content)
             .collect();
-        match goose_context_management::summarize(
+        match oi_kit_context_management::summarize(
             &model,
             None,
-            &goose_context_management::Templates::default(),
+            &oi_kit_context_management::Templates::default(),
             &visible,
         )
         .await
@@ -1028,7 +1029,7 @@ pub(crate) mod testing {
     use std::sync::{Arc, Mutex};
 
     use futures::stream;
-    use goose_providers::{
+    use oi_kit_providers::{
         base::{MessageStream, Provider},
         conversation::{
             message::Message,
@@ -1102,8 +1103,8 @@ pub(crate) mod testing {
 mod tests {
     use super::{testing::Scripted, *};
 
-    use goose_providers::conversation::message::MessageContent;
-    use goose_providers::errors::ProviderError;
+    use oi_kit_providers::conversation::message::MessageContent;
+    use oi_kit_providers::errors::ProviderError;
     use rmcp::model::Role;
 
     struct Echo(Mutex<Vec<String>>);
@@ -1447,7 +1448,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_responses_are_retryable_failures_not_results() {
-        // The GDK recovery operation retries an empty response three times.
+        // The oi-kit recovery operation retries an empty response three times.
         let blank = || Ok(Message::assistant().with_text("  "));
         let provider = Scripted::new(vec![blank(), Ok(Message::assistant().with_text("result"))]);
         let recovered = agent(provider, Arc::new(Echo(Mutex::new(Vec::new()))), 10);
@@ -1585,7 +1586,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_configured_context_limit_sets_the_compaction_threshold() {
-        // Unset, an unknown model compacts above 80% of Goose's 128k default.
+        // Unset, an unknown model compacts above 80% of oi-kit's 128k default.
         assert_eq!(model_calls(103_000, None).await, 3);
         assert_eq!(model_calls(103_000, Some(262_144)).await, 2);
         assert_eq!(model_calls(215_000, Some(262_144)).await, 3);
