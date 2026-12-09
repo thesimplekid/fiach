@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -7,7 +12,8 @@ use tokio::{io::AsyncWriteExt, process::Command};
 
 use crate::{
     forge::{
-        DiscoveryRequest, Forge, ForgeFuture, PullRequestSummary, ReviewComment, SyncPullRequest,
+        DiscoveryRequest, Forge, ForgeFuture, PullRequestSummary, ReviewComment,
+        ReviewRequestEvent, SyncPullRequest,
     },
     process::{CommandExt as _, LONG_COMMAND_TIMEOUT},
     reporting,
@@ -399,6 +405,164 @@ async fn fetch_author_associations(repo: &str, numbers: &[u64]) -> Result<HashMa
     Ok(associations)
 }
 
+fn build_review_request_events_query(pr: u64) -> String {
+    format!(
+        "query($owner: String!, $name: String!) {{ \
+         repository(owner: $owner, name: $name) {{ \
+           pullRequest(number: {pr}) {{ \
+             reviewRequests(first: 100) {{ \
+               nodes {{ \
+                 requestedReviewer {{ ... on User {{ login }} }} \
+               }} \
+             }} \
+             timelineItems(last: 100, itemTypes: [REVIEW_REQUESTED_EVENT]) {{ \
+               nodes {{ \
+                 ... on ReviewRequestedEvent {{ \
+                   createdAt \
+                   actor {{ login }} \
+                   requestedReviewer {{ ... on User {{ login }} }} \
+                 }} \
+               }} \
+             }} \
+           }} \
+         }} \
+       }}"
+    )
+}
+
+#[derive(Deserialize)]
+struct ReviewRequestEventsResponse {
+    data: ReviewRequestEventsData,
+}
+
+#[derive(Deserialize)]
+struct ReviewRequestEventsData {
+    repository: Option<ReviewRequestEventsRepo>,
+}
+
+#[derive(Deserialize)]
+struct ReviewRequestEventsRepo {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<ReviewRequestEventsPullRequest>,
+}
+
+#[derive(Deserialize)]
+struct ReviewRequestEventsPullRequest {
+    #[serde(default, rename = "reviewRequests")]
+    review_requests: GraphqlNodes<ActiveReviewRequestNode>,
+    #[serde(default, rename = "timelineItems")]
+    timeline_items: GraphqlNodes<TimelineReviewRequestNode>,
+}
+
+#[derive(Deserialize)]
+struct GraphqlNodes<T> {
+    #[serde(default)]
+    nodes: Vec<Option<T>>,
+}
+
+impl<T> Default for GraphqlNodes<T> {
+    fn default() -> Self {
+        Self { nodes: Vec::new() }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct GraphqlLogin {
+    #[serde(default)]
+    login: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct ActiveReviewRequestNode {
+    #[serde(default, rename = "requestedReviewer")]
+    requested_reviewer: Option<GraphqlLogin>,
+}
+
+#[derive(Default, Deserialize)]
+struct TimelineReviewRequestNode {
+    #[serde(default, rename = "createdAt")]
+    created_at: Option<String>,
+    #[serde(default)]
+    actor: Option<GraphqlLogin>,
+    #[serde(default, rename = "requestedReviewer")]
+    requested_reviewer: Option<GraphqlLogin>,
+}
+
+fn parse_review_request_events(owner: &str, bytes: &[u8]) -> Result<Vec<ReviewRequestEvent>> {
+    let response: ReviewRequestEventsResponse = serde_json::from_slice(bytes)
+        .context("Failed to parse review request events GraphQL response")?;
+    let Some(pr) = response
+        .data
+        .repository
+        .and_then(|repository| repository.pull_request)
+    else {
+        return Ok(Vec::new());
+    };
+
+    let active_reviewers: HashSet<String> = pr
+        .review_requests
+        .nodes
+        .into_iter()
+        .flatten()
+        .filter_map(|node| node.requested_reviewer.and_then(|reviewer| reviewer.login))
+        .map(|login| login.to_ascii_lowercase())
+        .collect();
+
+    if active_reviewers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut events = Vec::new();
+    for node in pr.timeline_items.nodes.into_iter().flatten() {
+        let Some(requester) = node.actor.and_then(|actor| actor.login) else {
+            continue;
+        };
+        let Some(reviewer) = node.requested_reviewer.and_then(|reviewer| reviewer.login) else {
+            continue;
+        };
+        let Some(created_at) = node.created_at else {
+            continue;
+        };
+        if !active_reviewers.contains(&reviewer.to_ascii_lowercase()) {
+            continue;
+        }
+        // GitHub restricts requesting reviewers to repository owners, org
+        // members, and collaborators with triage/write access.
+        let requester_association = if requester.eq_ignore_ascii_case(owner) {
+            "OWNER".to_string()
+        } else {
+            "COLLABORATOR".to_string()
+        };
+        events.push(ReviewRequestEvent {
+            requester,
+            requester_association,
+            reviewer,
+            created_at,
+        });
+    }
+
+    Ok(events)
+}
+
+async fn fetch_review_request_events(repo: &str, pr: u64) -> Result<Vec<ReviewRequestEvent>> {
+    let (owner, name) = split_repo_name(repo)?;
+    let query = build_review_request_events_query(pr);
+    let output = Command::new("gh")
+        .args(["api", "graphql", "-f", &format!("owner={owner}")])
+        .args(["-f", &format!("name={name}")])
+        .args(["-f", &format!("query={query}")])
+        .output_bounded("loading pull request review requests")
+        .await
+        .context("Failed to run gh api graphql")?;
+
+    if !output.status.success() {
+        let stderr = sanitize_stderr(&String::from_utf8_lossy(&output.stderr));
+        anyhow::bail!("gh api graphql failed for {repo}#{pr}: {stderr}");
+    }
+
+    parse_review_request_events(owner, &output.stdout)
+}
+
 async fn fetch_existing_pr_comments(
     repo: &str,
     pr_number: u64,
@@ -494,6 +658,14 @@ impl GhCli {
         numbers: &[u64],
     ) -> Result<HashMap<u64, String>> {
         fetch_author_associations(repo, numbers).await
+    }
+
+    pub async fn review_request_events(
+        &self,
+        repo: &str,
+        pr: u64,
+    ) -> Result<Vec<ReviewRequestEvent>> {
+        fetch_review_request_events(repo, pr).await
     }
 
     pub async fn existing_comments(
@@ -626,6 +798,77 @@ mod tests {
         assert!(query.contains("repository(owner: $owner, name: $name)"));
         assert!(query.contains("pr1: pullRequest(number: 1) { authorAssociation }"));
         assert!(query.contains("pr42: pullRequest(number: 42) { authorAssociation }"));
+    }
+
+    #[test]
+    fn review_request_events_query_fetches_active_and_timeline_items() {
+        let query = build_review_request_events_query(42);
+
+        assert!(query.contains("pullRequest(number: 42)"));
+        assert!(query.contains("reviewRequests(first: 100)"));
+        assert!(query.contains("timelineItems(last: 100, itemTypes: [REVIEW_REQUESTED_EVENT])"));
+    }
+
+    #[test]
+    fn parse_review_request_events_filters_to_active_user_reviewers() {
+        let payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewRequests": {
+                            "nodes": [
+                                { "requestedReviewer": { "login": "fiach-bot" } },
+                                { "requestedReviewer": {} }
+                            ]
+                        },
+                        "timelineItems": {
+                            "nodes": [
+                                {
+                                    "createdAt": "2026-10-01T00:00:00Z",
+                                    "actor": { "login": "owner" },
+                                    "requestedReviewer": { "login": "removed-bot" }
+                                },
+                                {
+                                    "createdAt": "2026-10-02T00:00:00Z",
+                                    "actor": { "login": "owner" },
+                                    "requestedReviewer": { "login": "fiach-bot" }
+                                },
+                                {
+                                    "createdAt": "2026-10-03T00:00:00Z",
+                                    "actor": { "login": "maintainer" },
+                                    "requestedReviewer": { "login": "FIACH-BOT" }
+                                },
+                                {
+                                    "createdAt": "2026-10-04T00:00:00Z",
+                                    "actor": { "login": "owner" },
+                                    "requestedReviewer": {}
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let events =
+            parse_review_request_events("owner", &serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ReviewRequestEvent {
+                    requester: "owner".to_string(),
+                    requester_association: "OWNER".to_string(),
+                    reviewer: "fiach-bot".to_string(),
+                    created_at: "2026-10-02T00:00:00Z".to_string(),
+                },
+                ReviewRequestEvent {
+                    requester: "maintainer".to_string(),
+                    requester_association: "COLLABORATOR".to_string(),
+                    reviewer: "FIACH-BOT".to_string(),
+                    created_at: "2026-10-03T00:00:00Z".to_string(),
+                },
+            ]
+        );
     }
 
     #[test]

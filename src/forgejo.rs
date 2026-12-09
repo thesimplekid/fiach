@@ -13,7 +13,7 @@ use tokio::process::Command;
 use crate::{
     forge::{
         DiscoveryRequest, ExistingSyncPr, Forge, ForgeFuture, PullRequestSummary, Repository,
-        SyncPullRequest, valid_component,
+        ReviewRequestEvent, SyncPullRequest, valid_component,
     },
     process::{CommandExt as _, LONG_COMMAND_TIMEOUT},
     reporting::ExistingPrComment,
@@ -69,9 +69,18 @@ struct PullRequest {
     created_at: String,
     updated_at: String,
     html_url: String,
+    #[serde(default)]
+    requested_reviewers: Option<Vec<User>>,
 }
 
 impl PullRequest {
+    fn has_requested_reviewer(&self, reviewer: &str) -> bool {
+        self.requested_reviewers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|user| user.login.eq_ignore_ascii_case(reviewer))
+    }
     fn context(&self) -> Result<Value> {
         ensure!(
             matches!(self.state.as_str(), "open" | "closed"),
@@ -137,6 +146,20 @@ impl Comment {
             url: Some(self.html_url.clone()),
         })
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct TimelineEvent {
+    #[serde(default, rename = "type")]
+    event_type: String,
+    #[serde(default)]
+    user: Option<User>,
+    #[serde(default)]
+    assignee: Option<User>,
+    #[serde(default)]
+    removed_assignee: bool,
+    #[serde(default)]
+    created_at: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -429,6 +452,54 @@ impl Forgejo {
         Ok(result)
     }
 
+    pub async fn review_request_events(&self, pr: u64) -> Result<Vec<ReviewRequestEvent>> {
+        let pull = self.pull(pr).await?;
+        if pull
+            .requested_reviewers
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let mut users: HashMap<String, String> = HashMap::new();
+        let mut events = Vec::new();
+        for event in self
+            .pages::<TimelineEvent>(&format!("/issues/{pr}/timeline"))
+            .await?
+        {
+            if event.event_type != "review_request" || event.removed_assignee {
+                continue;
+            }
+            let Some(requester) = event.user else {
+                continue;
+            };
+            let Some(reviewer) = event.assignee else {
+                continue;
+            };
+            let Some(created_at) = event.created_at else {
+                continue;
+            };
+            if !pull.has_requested_reviewer(&reviewer.login) {
+                continue;
+            }
+            let requester_association = if let Some(value) = users.get(&requester.login) {
+                value.clone()
+            } else {
+                let value = self.association(&requester.login).await?;
+                users.insert(requester.login.clone(), value.clone());
+                value
+            };
+            events.push(ReviewRequestEvent {
+                requester: requester.login,
+                requester_association,
+                reviewer: reviewer.login,
+                created_at,
+            });
+        }
+        Ok(events)
+    }
+
     async fn normalized_comment(
         &self,
         comment: &Comment,
@@ -574,6 +645,7 @@ struct DiscoveryFilter {
     updated_since: Option<OffsetDateTime>,
     exclude_drafts: bool,
     mention: Option<String>,
+    review_requested: Option<String>,
 }
 
 impl DiscoveryFilter {
@@ -590,6 +662,9 @@ impl DiscoveryFilter {
             } else if let Some(mention) = term.strip_prefix("mentions:") {
                 ensure!(valid_component(mention), "Invalid Forgejo mention filter");
                 filter.mention = Some(mention.to_owned());
+            } else if let Some(reviewer) = term.strip_prefix("user-review-requested:") {
+                ensure!(valid_component(reviewer), "Invalid Forgejo reviewer filter");
+                filter.review_requested = Some(reviewer.to_owned());
             } else if term.starts_with("state:") {
                 // State is handled below. Mention authorization is applied by
                 // the daemon against the complete discussion, not API search.
@@ -696,6 +771,11 @@ impl Forge for Forgejo {
                 }
                 for pr in values.into_iter().flatten() {
                     if filter.matches(&pr, request.state)? {
+                        if let Some(reviewer) = &filter.review_requested
+                            && !pr.has_requested_reviewer(reviewer)
+                        {
+                            continue;
+                        }
                         if let Some(mention) = &filter.mention
                             && !self.has_mention(&pr, mention).await?
                         {
@@ -1366,6 +1446,94 @@ mod tests {
                 permitted
             );
         }
+        mock.done();
+    }
+
+    #[tokio::test]
+    async fn discover_filters_by_requested_reviewer() {
+        let mut requested = pull(1);
+        requested["requested_reviewers"] = json!([{"login": "fiach-bot"}]);
+        let mut other = pull(2);
+        other["requested_reviewers"] = json!([{"login": "someone-else"}]);
+        let mut none = pull(3);
+        none["requested_reviewers"] = Value::Null;
+        let (mock, client) = Mock::start(vec![
+            Reply::get(
+                "/pulls?state=open&sort=recentupdate&limit=50&page=1",
+                json!([requested, other, none]),
+            ),
+            Reply::get(
+                "/pulls?state=open&sort=recentupdate&limit=50&page=2",
+                json!([]),
+            ),
+        ])
+        .await;
+        let prs = client
+            .discover(DiscoveryRequest {
+                repository: REPO,
+                state: "open",
+                search: "state:open user-review-requested:fiach-bot",
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 1);
+        mock.done();
+    }
+
+    #[tokio::test]
+    async fn review_request_events_filter_to_active_reviewers_and_resolve_associations() {
+        let mut pr = pull(1);
+        pr["requested_reviewers"] = json!([{"login": "fiach-bot"}]);
+        let timeline = json!([
+            {
+                "type": "comment",
+                "user": {"login": "owner"},
+                "created_at": "2026-10-01T00:00:00Z"
+            },
+            {
+                "type": "review_request",
+                "user": {"login": "owner"},
+                "assignee": {"login": "removed-bot"},
+                "removed_assignee": false,
+                "created_at": "2026-10-02T00:00:00Z"
+            },
+            {
+                "type": "review_request",
+                "user": {"login": "owner"},
+                "assignee": {"login": "fiach-bot"},
+                "removed_assignee": true,
+                "created_at": "2026-10-03T00:00:00Z"
+            },
+            {
+                "type": "review_request",
+                "user": {"login": "writer"},
+                "assignee": {"login": "fiach-bot"},
+                "removed_assignee": false,
+                "created_at": "2026-10-04T00:00:00Z"
+            }
+        ]);
+        let (mock, client) = Mock::start(vec![
+            Reply::get("/pulls/1", pr),
+            Reply::get("/issues/1/timeline?limit=50&page=1", timeline),
+            Reply::get("/issues/1/timeline?limit=50&page=2", json!([])),
+            Reply::get(
+                "/collaborators/writer/permission",
+                json!({"permission": "write"}),
+            ),
+        ])
+        .await;
+        let events = client.review_request_events(1).await.unwrap();
+        assert_eq!(
+            events,
+            vec![ReviewRequestEvent {
+                requester: "writer".to_string(),
+                requester_association: "COLLABORATOR".to_string(),
+                reviewer: "fiach-bot".to_string(),
+                created_at: "2026-10-04T00:00:00Z".to_string(),
+            }]
+        );
         mock.done();
     }
 }
