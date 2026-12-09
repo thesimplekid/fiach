@@ -973,44 +973,6 @@ pub fn reporting_tools() -> Vec<Tool> {
                 vec!["prior_finding_id", "resolved", "rationale"],
             ),
         ),
-        Tool::new(
-            "submit_duplicate_decision".to_string(),
-            "Submit whether one verified finding was already reported in existing PR discussion."
-                .to_string(),
-            object_schema(
-                vec![
-                    (
-                        "finding_id",
-                        string_schema("Verified finding id, for example F-1"),
-                    ),
-                    (
-                        "already_reported",
-                        bool_schema(
-                            "Whether an existing PR comment already reports the same root issue",
-                        ),
-                    ),
-                    (
-                        "matching_comment_ids",
-                        array_schema(number_schema("GitHub comment or review id that matched")),
-                    ),
-                    (
-                        "confidence",
-                        string_schema("Confidence in the duplicate decision"),
-                    ),
-                    (
-                        "rationale",
-                        string_schema("Brief rationale citing why the comments do or do not match"),
-                    ),
-                ],
-                vec![
-                    "finding_id",
-                    "already_reported",
-                    "matching_comment_ids",
-                    "confidence",
-                    "rationale",
-                ],
-            ),
-        ),
     ]
 }
 

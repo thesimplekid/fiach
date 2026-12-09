@@ -23,6 +23,9 @@ use goose::{
 use oi_kit_agent::{
     empty_response::{EMPTY_RESPONSE_MESSAGE, EmptyResponseOperation},
     events::AgentEvent,
+    final_output::{
+        FINAL_OUTPUT_TOOL_NAME, FinalOutputOperation, FinalOutputSchemaSource, FinalOutputTool,
+    },
     inference::{InferenceEffect, InferenceRunner},
     machine::{EffectHandler, MachineSession, SessionLoader, StateMachine, Step},
     operation::{
@@ -73,9 +76,9 @@ pub(crate) struct LoopConfig {
     pub tools: Vec<Arc<dyn HostTools>>,
     /// Model turns allowed per reply.
     pub max_turns: u32,
-    /// Ends a reply before the next model call once it holds, e.g. after an
-    /// authoritative submission.
-    pub stop_when: Option<StopCondition>,
+    /// JSON Schema for structured final output collected via oi-kit's
+    /// `FinalOutputOperation`.
+    pub final_output_schema: Option<serde_json::Value>,
 }
 
 /// Model settings for an agent session. `context_limit` is the context window
@@ -103,8 +106,6 @@ pub(crate) fn verifier_context_limit(
         None
     })
 }
-
-pub(crate) type StopCondition = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Provider usage, one entry per model call. Clones share the same log, so
 /// several sessions can account into one budget.
@@ -147,7 +148,7 @@ pub(crate) struct AgentLoop {
     system_prompt: String,
     tools: Mutex<Vec<Arc<dyn HostTools>>>,
     max_turns: AtomicU32,
-    stop_when: Option<StopCondition>,
+    final_output_schema: Mutex<Option<serde_json::Value>>,
     conversation: Mutex<Conversation>,
     usage: UsageLog,
     turn_limit_reached: Arc<AtomicBool>,
@@ -164,7 +165,7 @@ impl AgentLoop {
             system_prompt: config.system_prompt,
             tools: Mutex::new(config.tools),
             max_turns: AtomicU32::new(config.max_turns),
-            stop_when: config.stop_when,
+            final_output_schema: Mutex::new(config.final_output_schema),
             conversation: Mutex::new(Conversation::empty()),
             usage: UsageLog::default(),
             turn_limit_reached: Arc::new(AtomicBool::new(false)),
@@ -176,6 +177,11 @@ impl AgentLoop {
     /// results stay in the conversation.
     pub fn set_tools(&self, tools: Vec<Arc<dyn HostTools>>) {
         *lock(&self.tools) = tools;
+    }
+
+    /// Replaces the structured final-output schema from the next reply on.
+    pub fn set_final_output_schema(&self, schema: Option<serde_json::Value>) {
+        *lock(&self.final_output_schema) = schema;
     }
 
     /// Lowers the per-reply turn budget; it is never raised.
@@ -197,6 +203,12 @@ impl AgentLoop {
     /// Completed compactions recorded in this session's usage log.
     pub fn compactions(&self) -> u64 {
         self.usage.compactions()
+    }
+
+    /// Validated JSON string accepted by `FinalOutputOperation` in the latest
+    /// turn, if any.
+    pub fn final_output(&self) -> Option<String> {
+        FinalOutputTool::latest_turn_output(&lock(&self.conversation))
     }
 
     /// Text of the assistant's final messages, after the last tool result or
@@ -255,29 +267,36 @@ impl AgentLoop {
         lock(&self.conversation).push(message.with_generated_id_if_missing());
 
         let host_tools = lock(&self.tools).clone();
+        let final_output_schema = lock(&self.final_output_schema).clone();
         let tools = host_tools.iter().fold(ToolOperation::new(), |op, tools| {
             op.with_provider(Arc::new(HostToolProvider(tools.clone())))
         });
-        let known: HashSet<String> = host_tools
+        let mut known: HashSet<String> = host_tools
             .iter()
             .flat_map(|tools| tools.tools())
             .map(|tool| tool.name.to_string())
             .collect();
+        if final_output_schema.is_some() {
+            known.insert(FINAL_OUTPUT_TOOL_NAME.to_owned());
+        }
         let mut steps: Vec<Step<'_, LoopSession, LoopEffect>> = vec![
             Step::Operation(Arc::new(SystemPrompt(self.system_prompt(&host_tools)))),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnknownTools(known))),
+            Step::Operation(Arc::new(EmptyResponseOperation)),
+            Step::Operation(Arc::new(EmptyResponse)),
         ];
-        if let Some(stop_when) = &self.stop_when {
-            steps.push(Step::Operation(Arc::new(StopWhen(stop_when.clone()))));
+        if let Some(schema) = final_output_schema {
+            steps.push(Step::Operation(Arc::new(FinalOutputOperation::new(
+                Arc::new(StaticFinalOutputSchema(schema)),
+                true,
+            ))));
         }
         steps.extend([
             Step::Operation(Arc::new(TurnLimit {
                 max_turns: self.max_turns.load(Ordering::SeqCst),
                 reached: self.turn_limit_reached.clone(),
             })) as Step<'_, LoopSession, LoopEffect>,
-            Step::Operation(Arc::new(EmptyResponseOperation)),
-            Step::Operation(Arc::new(EmptyResponse)),
             Step::Operation(Arc::new(Compaction {
                 provider: self.provider.clone(),
                 model_config: self.model_config.clone(),
@@ -392,6 +411,12 @@ impl MachineEffect for LoopEffect {
         if let LoopEffect::Conversation(effect) = self {
             effect.ensure_message_ids();
         }
+    }
+}
+
+impl From<ConversationEffect> for LoopEffect {
+    fn from(effect: ConversationEffect) -> Self {
+        LoopEffect::Conversation(effect)
     }
 }
 
@@ -579,26 +604,11 @@ impl Operation<LoopSession, LoopEffect> for UnknownTools {
     }
 }
 
-/// Ends the reply once the host's stop condition holds.
-struct StopWhen(StopCondition);
+struct StaticFinalOutputSchema(serde_json::Value);
 
-#[async_trait::async_trait]
-impl Operation<LoopSession, LoopEffect> for StopWhen {
-    fn name(&self) -> &'static str {
-        "stop_when"
-    }
-
-    async fn run(
-        &self,
-        _session: &LoopSession,
-        _conversation: &Conversation,
-        _emit: &Emitter,
-    ) -> Result<OperationResult<LoopEffect>> {
-        if (self.0)() {
-            yielded()
-        } else {
-            not_applicable()
-        }
+impl FinalOutputSchemaSource<LoopSession> for StaticFinalOutputSchema {
+    fn json_schema(&self, _session: &LoopSession) -> Option<serde_json::Value> {
+        Some(self.0.clone())
     }
 }
 
@@ -1155,7 +1165,7 @@ mod tests {
                 system_prompt: "Policy.".into(),
                 tools: vec![tools],
                 max_turns,
-                stop_when: None,
+                final_output_schema: None,
             },
         )
     }
@@ -1370,22 +1380,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_condition_ends_the_reply_before_another_model_call() {
+    async fn final_output_validates_nudges_and_ends_without_extra_model_call() {
+        let valid_call = Message::assistant().with_tool_request(
+            "call-2",
+            Ok(
+                CallToolRequestParams::new(FINAL_OUTPUT_TOOL_NAME).with_arguments(
+                    serde_json::json!({"answer": "ok"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            ),
+        );
+        let invalid_call = Message::assistant().with_tool_request(
+            "call-1",
+            Ok(CallToolRequestParams::new(FINAL_OUTPUT_TOOL_NAME)
+                .with_arguments(serde_json::json!({"wrong": 1}).as_object().unwrap().clone())),
+        );
         let provider = Scripted::new(vec![
-            Ok(tool_call("call-1", "echo")),
+            Ok(Message::assistant().with_text("plain text first")),
+            Ok(invalid_call),
+            Ok(valid_call),
             Err(ProviderError::RequestFailed("must not be reached".into())),
         ]);
-        let tools = Arc::new(Echo(Mutex::new(Vec::new())));
-        let echoes = tools.clone();
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["answer"],
+            "properties": { "answer": { "type": "string" } }
+        });
         let agent = AgentLoop::new(
             "test",
             LoopConfig {
                 provider: provider.clone(),
                 model_config: ModelConfig::new("scripted"),
                 system_prompt: "Policy.".into(),
-                tools: vec![tools],
+                tools: Vec::new(),
                 max_turns: 10,
-                stop_when: Some(Arc::new(move || !lock(&echoes.0).is_empty())),
+                final_output_schema: Some(schema),
             },
         );
 
@@ -1399,8 +1431,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(end, ReplyEnd::Finished);
-        assert_eq!(lock(&provider.calls).len(), 1);
-        assert_eq!(tool_results(&agent), ["false:echoed"]);
+        assert_eq!(lock(&provider.calls).len(), 3);
+        assert_eq!(agent.final_output().as_deref(), Some(r#"{"answer":"ok"}"#));
+        assert_eq!(agent.final_text(), r#"{"answer":"ok"}"#);
     }
 
     #[tokio::test]
@@ -1570,7 +1603,7 @@ mod tests {
                 system_prompt: "Policy.".into(),
                 tools: vec![Arc::new(Echo(Mutex::new(Vec::new())))],
                 max_turns: 10,
-                stop_when: None,
+                final_output_schema: None,
             },
         );
         agent
