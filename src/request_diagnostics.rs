@@ -3,7 +3,7 @@
 use std::error::Error;
 
 use anyhow::Result;
-use goose_providers::request_log::{self, RequestLogHandle, RequestLogger};
+use oi_kit_providers::request_log::{self, RequestLogHandle, RequestLogger};
 use serde_json::Value;
 
 pub fn install() -> Result<()> {
@@ -124,7 +124,7 @@ pub(crate) fn is_bad_request(message: &str) -> bool {
 }
 
 pub(crate) fn permanent_rejection(error: &anyhow::Error) -> bool {
-    use goose_providers::errors::ProviderError;
+    use oi_kit_providers::errors::ProviderError;
     if let Some(provider_error) = error.downcast_ref::<ProviderError>() {
         return match provider_error {
             ProviderError::InvalidValue(_) | ProviderError::ContextLengthExceeded(_) => true,
@@ -240,7 +240,7 @@ mod tests {
     fn wrapped_bad_requests_are_terminal_but_transient_errors_are_not() {
         let error = anyhow::anyhow!("Bad request (400): invalid parameter").context("screening");
         assert!(permanent_rejection(&error));
-        let rate_limit = goose_providers::errors::ProviderError::RateLimitExceeded {
+        let rate_limit = oi_kit_providers::errors::ProviderError::RateLimitExceeded {
             details: "HTTP 429 after an earlier HTTP 400".into(),
             retry_delay: None,
         };

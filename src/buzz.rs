@@ -739,6 +739,8 @@ mod tests {
             pr_classification: "42".to_string(),
             duration_secs: 1,
             input_tokens: 0,
+            cached_input_tokens: 0,
+            compactions: 0,
             output_tokens: 0,
             total_tokens: 0,
             cost_usd: None,

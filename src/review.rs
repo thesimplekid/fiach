@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use goose::model_config::model_config_from_user_config;
-use goose_providers::{
+use oi_kit_providers::{
     canonical::maybe_get_canonical_model,
     conversation::{message::Message, token_usage::ProviderUsage},
 };
@@ -144,6 +144,8 @@ fn nonnegative_token_count(tokens: Option<i64>) -> u64 {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SessionUsageSnapshot {
     input_tokens: u64,
+    /// Input tokens the provider reported as served from its prompt cache.
+    cached_input_tokens: u64,
     output_tokens: u64,
     total_tokens: u64,
 }
@@ -152,6 +154,9 @@ impl SessionUsageSnapshot {
     fn since(self, previous: Self) -> Self {
         Self {
             input_tokens: self.input_tokens.saturating_sub(previous.input_tokens),
+            cached_input_tokens: self
+                .cached_input_tokens
+                .saturating_sub(previous.cached_input_tokens),
             output_tokens: self.output_tokens.saturating_sub(previous.output_tokens),
             total_tokens: self.total_tokens.saturating_sub(previous.total_tokens),
         }
@@ -163,6 +168,8 @@ impl SessionUsageSnapshot {
             let input_tokens = nonnegative_token_count(usage.usage.input_tokens);
             let output_tokens = nonnegative_token_count(usage.usage.output_tokens);
             snapshot.input_tokens += input_tokens;
+            snapshot.cached_input_tokens +=
+                nonnegative_token_count(usage.usage.cache_read_input_tokens);
             snapshot.output_tokens += output_tokens;
             snapshot.total_tokens +=
                 nonnegative_token_count(usage.usage.total_tokens).max(input_tokens + output_tokens);
@@ -377,7 +384,7 @@ pub struct ReviewParams {
     pub pr_number: u64,
     /// Model identifier for the configured provider.
     pub model: String,
-    /// Goose provider name (e.g., openrouter, anthropic, openai, google).
+    /// oi-kit provider name (e.g., openrouter, anthropic, openai, google).
     pub provider: String,
     /// Optional model override for the verifier pass.
     pub verifier_model: Option<String>,
@@ -393,8 +400,8 @@ pub struct ReviewParams {
     pub skill: Option<String>,
     /// Path to the persona file or builtin
     pub persona: crate::persona::PersonaSource,
-    /// Focused review lanes to run as Goose delegate subagents before the
-    /// parent finder submits the combined structured result.
+    /// Focused review lanes to run as inspection-only oi-kit sessions before the
+    /// coordinator submits the combined structured result.
     pub review_lanes: Vec<String>,
     /// Optional user-provided focus prompts keyed by lane name.
     pub review_lane_prompts: HashMap<String, String>,
@@ -1047,6 +1054,9 @@ pub async fn run_review(
     let mut peak_input_tokens = 0u64;
     let mut total_output_tokens = 0u64;
     let mut total_processed_tokens = 0u64; // For informational logging
+    // Agent sessions only; the single-shot selection calls are not counted.
+    let mut verifier_cached_input_tokens = 0u64;
+    let mut verifier_compactions = 0u64;
     let mut direct_call_cost_usd = None;
     let skills_dir = resolve_skills_dir()?;
     let reporting_artifact = Arc::new(Mutex::new(ReportingArtifact::default()));
@@ -1229,7 +1239,7 @@ pub async fn run_review(
                     );
 
                     let discovery_message =
-                        goose_providers::conversation::message::Message::user().with_text(&prompt);
+                        oi_kit_providers::conversation::message::Message::user().with_text(&prompt);
 
                     // Call the LLM to pick the skill
                     match provider
@@ -1862,6 +1872,8 @@ pub async fn run_review(
             })
             .await?;
             peak_input_tokens = peak_input_tokens.max(verifier_result.peak_input_tokens);
+            verifier_cached_input_tokens += verifier_result.cached_input_tokens;
+            verifier_compactions += verifier_result.compactions;
             total_output_tokens += verifier_result.output_tokens;
             total_processed_tokens += verifier_result.total_tokens;
             add_known_cost(&mut main_session_cost_usd, verifier_result.cost_usd);
@@ -1925,6 +1937,11 @@ pub async fn run_review(
         let resumed_calls = coordinator.usage();
         let resumed_usage = SessionUsageSnapshot::from_usage(&resumed_calls);
         let delta = resumed_usage.since(finder_usage);
+        let cached_input_tokens = lane_usage.cached_input_tokens
+            + resumed_usage.cached_input_tokens
+            + verifier_cached_input_tokens;
+        let compactions =
+            lanes.usage.compactions() + coordinator.compactions() + verifier_compactions;
         peak_input_tokens =
             peak_input_tokens.max(lane_usage.input_tokens + resumed_usage.input_tokens);
         total_output_tokens += delta.output_tokens;
@@ -1994,6 +2011,8 @@ pub async fn run_review(
             pr = %pr_classification,
             duration = %format!("{}s", duration_secs),
             tokens = %format!("in:{} peak:{} out:{} total:{}", total_processed_tokens, peak_input_tokens, total_output_tokens, total_tokens),
+            cached_input_tokens,
+            compactions,
             cost = %format_cost(cost_usd),
             incomplete = artifact.is_incomplete(),
             "Review finished"
@@ -2027,6 +2046,8 @@ pub async fn run_review(
                 pr_classification,
                 duration_secs,
                 input_tokens: peak_input_tokens,
+                cached_input_tokens,
+                compactions,
                 output_tokens: total_output_tokens,
                 total_tokens: total_processed_tokens,
                 cost_usd,
@@ -2510,6 +2531,8 @@ pub(crate) async fn fetch_existing_pr_comments(
 #[derive(Debug, Default)]
 pub struct VerificationStats {
     pub peak_input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub compactions: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: Option<f64>,
@@ -2959,6 +2982,8 @@ async fn run_verification_pass(params: VerificationParams<'_>) -> Result<Verific
     let tokens = SessionUsageSnapshot::from_usage(&usage);
     Ok(VerificationStats {
         peak_input_tokens: tokens.input_tokens,
+        cached_input_tokens: tokens.cached_input_tokens,
+        compactions: agent.compactions(),
         output_tokens: tokens.output_tokens,
         total_tokens: tokens.input_tokens + tokens.output_tokens,
         cost_usd: usage_cost(&usage),
@@ -3448,12 +3473,12 @@ Reviewed the PR and found no vulnerabilities.
 
     #[test]
     fn usage_snapshot_sums_calls_and_normalizes_values() {
-        use goose_providers::conversation::token_usage::Usage;
+        use oi_kit_providers::conversation::token_usage::Usage;
 
         let usage = [
             ProviderUsage::new(
                 "model".into(),
-                Usage::new(Some(1_000), Some(200), Some(900)),
+                Usage::new(Some(1_000), Some(200), Some(900)).with_cache_tokens(Some(700), None),
             ),
             ProviderUsage::new("model".into(), Usage::new(Some(200), Some(100), None)),
             ProviderUsage::new("model".into(), Usage::new(Some(-1), None, None)),
@@ -3463,6 +3488,7 @@ Reviewed the PR and found no vulnerabilities.
             SessionUsageSnapshot::from_usage(&usage),
             SessionUsageSnapshot {
                 input_tokens: 1_200,
+                cached_input_tokens: 700,
                 output_tokens: 300,
                 total_tokens: 1_500,
             }
@@ -3471,7 +3497,7 @@ Reviewed the PR and found no vulnerabilities.
 
     #[test]
     fn usage_cost_sums_reported_charges_and_falls_back_per_call() {
-        use goose_providers::conversation::token_usage::{CostSource, Usage};
+        use oi_kit_providers::conversation::token_usage::{CostSource, Usage};
 
         let reported = ProviderUsage::new(
             "unknown".into(),
@@ -3509,7 +3535,7 @@ Reviewed the PR and found no vulnerabilities.
 
     #[test]
     fn skill_selection_cost_prefers_charge_and_falls_back_to_prices() {
-        use goose_providers::conversation::token_usage::{CostSource, ProviderUsage, Usage};
+        use oi_kit_providers::conversation::token_usage::{CostSource, ProviderUsage, Usage};
 
         let mut usage = ProviderUsage::new(
             "unknown".to_string(),
@@ -3737,16 +3763,19 @@ Reviewed the PR and found no vulnerabilities.
     fn continuation_usage_counts_only_new_work() {
         let finder = SessionUsageSnapshot {
             input_tokens: 100,
+            cached_input_tokens: 60,
             output_tokens: 20,
             total_tokens: 120,
         };
         let resumed = SessionUsageSnapshot {
             input_tokens: 175,
+            cached_input_tokens: 130,
             output_tokens: 35,
             total_tokens: 210,
         };
         let delta = resumed.since(finder);
         assert_eq!(delta.input_tokens, 75);
+        assert_eq!(delta.cached_input_tokens, 70);
         assert_eq!(delta.output_tokens, 15);
         assert_eq!(delta.total_tokens, 90);
         assert_eq!(finder.since(resumed), SessionUsageSnapshot::default());
@@ -3796,7 +3825,7 @@ Reviewed the PR and found no vulnerabilities.
         client: &ReportingClient,
         message: Message,
     ) -> CallToolResult {
-        let goose_providers::conversation::message::MessageContent::ToolRequest(request) =
+        let oi_kit_providers::conversation::message::MessageContent::ToolRequest(request) =
             &message.content[0]
         else {
             panic!("expected tool request");
@@ -4215,7 +4244,7 @@ Reviewed the PR and found no vulnerabilities.
     #[tokio::test]
     async fn duplicate_continuation_only_reaches_duplicate_decisions() {
         use crate::review::agent_loop::testing::Scripted;
-        use goose_providers::model::ModelConfig;
+        use oi_kit_providers::model::ModelConfig;
 
         let workspace = tempfile::tempdir().unwrap();
         let mut artifact = ReportingArtifact::default();

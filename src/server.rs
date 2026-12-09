@@ -438,9 +438,16 @@ fn render_metrics(
         ("unverified", 0),
     ]);
     let mut recorded_cost = 0.0;
+    let (mut input, mut cached_input, mut output_tokens) = (0u64, 0u64, 0u64);
+    let (mut compactions, mut duration_secs) = (0u64, 0u64);
     for review in reviews {
         *review_counts.entry(review.status.as_str()).or_default() += 1;
         recorded_cost += review.cost_usd.unwrap_or(0.0);
+        input += review.input_tokens;
+        cached_input += review.cached_input_tokens;
+        output_tokens += review.output_tokens;
+        compactions += review.compactions;
+        duration_secs += review.duration_secs;
     }
     output.push_str(
         "# HELP fiach_reviews Current durable review records by status.\n\
@@ -454,6 +461,33 @@ fn render_metrics(
          # TYPE fiach_recorded_review_cost_usd gauge\n",
     );
     let _ = writeln!(output, "fiach_recorded_review_cost_usd {recorded_cost:.6}");
+    output.push_str(
+        "# HELP fiach_recorded_review_tokens Sum of tokens recorded on current durable reviews. cached_input is the part of input served from the provider's prompt cache.\n\
+         # TYPE fiach_recorded_review_tokens gauge\n",
+    );
+    for (kind, value) in [
+        ("input", input),
+        ("cached_input", cached_input),
+        ("output", output_tokens),
+    ] {
+        let _ = writeln!(
+            output,
+            "fiach_recorded_review_tokens{{kind=\"{kind}\"}} {value}"
+        );
+    }
+    output.push_str(
+        "# HELP fiach_recorded_review_compactions Sum of context compactions recorded on current durable reviews.\n\
+         # TYPE fiach_recorded_review_compactions gauge\n",
+    );
+    let _ = writeln!(output, "fiach_recorded_review_compactions {compactions}");
+    output.push_str(
+        "# HELP fiach_recorded_review_duration_seconds Sum of run time recorded on current durable reviews.\n\
+         # TYPE fiach_recorded_review_duration_seconds gauge\n",
+    );
+    let _ = writeln!(
+        output,
+        "fiach_recorded_review_duration_seconds {duration_secs}"
+    );
 
     let failed = summarize_failed_reviews(reviews, unix_now());
     output.push_str(
@@ -840,5 +874,35 @@ mod tests {
         assert!(metrics.contains("fiach_scheduler_jobs{status=\"queued\"} 2"));
         assert!(metrics.contains("fiach_scheduler_jobs{status=\"running\"} 1"));
         assert!(metrics.contains("fiach_recorded_review_cost_usd 0.000000"));
+    }
+
+    #[test]
+    fn metrics_sum_recorded_usage_across_reviews() {
+        let review = |input: u64, compactions: u64| -> crate::state::ReviewRecord {
+            serde_json::from_value(serde_json::json!({
+                "commit_hash": "abc", "model": "test", "timestamp": 1, "findings_count": 0,
+                "status": "none", "severity": "none", "pr_classification": "bug",
+                "duration_secs": 30, "input_tokens": input, "cached_input_tokens": input / 2,
+                "output_tokens": 10, "total_tokens": input + 10, "compactions": compactions
+            }))
+            .unwrap()
+        };
+        // Records written before these fields existed read as zero.
+        let legacy: crate::state::ReviewRecord = serde_json::from_value(serde_json::json!({
+            "commit_hash": "old", "model": "test", "timestamp": 1, "findings_count": 0,
+            "status": "none", "severity": "none", "pr_classification": "bug"
+        }))
+        .unwrap();
+
+        let metrics = render_metrics(
+            &crate::scheduler::SchedulerStats::default(),
+            &[review(1_000, 2), review(400, 1), legacy],
+        );
+
+        assert!(metrics.contains("fiach_recorded_review_tokens{kind=\"input\"} 1400"));
+        assert!(metrics.contains("fiach_recorded_review_tokens{kind=\"cached_input\"} 700"));
+        assert!(metrics.contains("fiach_recorded_review_tokens{kind=\"output\"} 20"));
+        assert!(metrics.contains("fiach_recorded_review_compactions 3"));
+        assert!(metrics.contains("fiach_recorded_review_duration_seconds 60"));
     }
 }

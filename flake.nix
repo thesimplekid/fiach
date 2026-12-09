@@ -100,7 +100,7 @@
               lockFile = ./Cargo.lock;
               outputHashes = {
                 "buzz-client-0.1.0" = "sha256-qxOkoR44k3pr9+TmRSZWmRZRXt+56ohCrE4zwF+/nMM=";
-                "goose-1.61.1" = "sha256-Sxfq4fw/HiCCVWwomAeB9UW5wtYFGUFF1hp0x8cdKYY=";
+                "goose-1.62.0" = "sha256-of4C5l3j94lv4WUS5tXt2wT+Tqr/aVJN9+o/ImI4z/M=";
               };
             };
 
@@ -426,7 +426,7 @@
             provider = lib.mkOption {
               type = lib.types.enum [ "openrouter" "anthropic" "openai" "google" "chatgpt_codex" ];
               default = "openrouter";
-              description = "Goose provider to use for reviews";
+              description = "oi-kit provider to use for reviews";
             };
 
             verifierModel = lib.mkOption {
@@ -438,7 +438,7 @@
             verifierProvider = lib.mkOption {
               type = lib.types.nullOr (lib.types.enum [ "openrouter" "anthropic" "openai" "google" "chatgpt_codex" ]);
               default = null;
-              description = "Goose provider to use for the verifier pass. Defaults to services.fiach.provider when unset.";
+              description = "oi-kit provider to use for the verifier pass. Defaults to services.fiach.provider when unset.";
             };
 
             dedupeExistingComments = lib.mkOption {

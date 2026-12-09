@@ -1,4 +1,4 @@
-//! Shared, optional Jev decisions through the GDK TypeSafe provider.
+//! Shared, optional Jev decisions through the oi-kit TypeSafe provider.
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use goose_providers::{
+use oi_kit_providers::{
     api_client::{ApiClient, AuthMethod},
     decision::{DecisionProvider, DecisionQuestion as Question, DecisionRequest, DecisionResponse},
     errors::ProviderError,
@@ -277,7 +277,7 @@ pub(crate) fn is_size_rejection(error: &anyhow::Error) -> bool {
 fn is_provider_size_rejection(error: &ProviderError) -> bool {
     match error {
         ProviderError::ContextLengthExceeded(_) => true,
-        // GDK maps some TypeSafe 400/422 bodies to RequestFailed and keeps
+        // oi-kit maps some TypeSafe 400/422 bodies to RequestFailed and keeps
         // the HTTP status in these prefixes. Do not classify unrelated errors.
         ProviderError::RequestFailed(message)
             if message.starts_with("Bad request (400):")
@@ -498,7 +498,7 @@ mod tests {
             (429, "Token rate limit exceeded", "", false),
             (529, "Context length exceeded", "", false),
         ] {
-            let error = goose_providers::http_status::map_http_error_to_provider_error(
+            let error = oi_kit_providers::http_status::map_http_error_to_provider_error(
                 StatusCode::from_u16(status).unwrap(),
                 Some(json!({"detail": {"error_type": code, "message": message}})),
                 "http://localhost/v1/systemone",

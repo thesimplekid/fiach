@@ -182,6 +182,12 @@ pub struct ReviewRecord {
     pub duration_secs: u64,
     #[serde(default)]
     pub input_tokens: u64,
+    /// Input tokens agent sessions reported as served from the provider's prompt cache.
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    /// Times an agent session summarized its history to stay within the context window.
+    #[serde(default)]
+    pub compactions: u64,
     #[serde(default)]
     pub output_tokens: u64,
     #[serde(default)]
@@ -861,6 +867,8 @@ pub fn lock_for_review(
                 pr_classification: "none".to_string(),
                 duration_secs: 0,
                 input_tokens: 0,
+                cached_input_tokens: 0,
+                compactions: 0,
                 output_tokens: 0,
                 total_tokens: 0,
                 cost_usd: Some(0.0),
@@ -1441,6 +1449,8 @@ mod tests {
             pr_classification: "none".to_string(),
             duration_secs: 0,
             input_tokens: 0,
+            cached_input_tokens: 0,
+            compactions: 0,
             output_tokens: 0,
             total_tokens: 0,
             cost_usd: Some(0.0),

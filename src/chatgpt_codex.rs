@@ -21,7 +21,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures::{Stream, StreamExt};
 use goose::providers::chatgpt_codex::reasoning_levels_for_model;
-use goose_providers::{
+use oi_kit_providers::{
     base::{MessageStream, Provider},
     conversation::message::{Message, MessageContent},
     errors::ProviderError,

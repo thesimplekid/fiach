@@ -2,7 +2,7 @@
 
 > **Main repository:** `ssh://git@git.cashu.dev/thesimplekid/fiach.git`. The GitHub repository is just a mirror.
 
-**Fiach** (Irish for *Hunter* or *Seeker*) is an autonomous, AI-powered PR reviewer built in Rust on the [goose](https://github.com/aaif-goose/goose) development kit (GDK). 
+**Fiach** (Irish for *Hunter* or *Seeker*) is an autonomous, AI-powered PR reviewer built in Rust on [oi-kit](https://github.com/aaif-goose/goose).
 
 It acts as a background daemon that monitors configured GitHub repositories, checks out active Pull Requests, and uses an LLM (OpenRouter by default, or OpenAI, Anthropic, or Google directly) to review the code against a fully customizable **Persona**. If the agent finds actionable issues (like security vulnerabilities or code quality violations), `fiach` can automatically report them by commenting on the PR or opening a dedicated disclosure PR on a centralized tracking repository.
 
@@ -113,7 +113,7 @@ process itself.
 
 The review agent can execute shell commands. In sandbox mode, provider API keys never enter the `systemd-nspawn` container. A per-job model broker on the host listens on Unix sockets bound read-only at `/run/fiach-broker`, and `fiach broker-bridge` inside the container exposes them on loopback ports through `OPENROUTER_HOST`, `OPENAI_HOST`, `ANTHROPIC_HOST`, `GOOGLE_HOST`, `TYPESAFE_HOST`, and `CHATGPT_CODEX_HOST`, with a random per-job key in the matching `*_API_KEY` variable. The broker:
 
-- accepts only the endpoints Goose and Jev use and only the job's finder, verifier, and Jev models;
+- accepts only the endpoints `oi-kit` and Jev use and only the job's finder, verifier, and Jev models;
 - replaces the per-job key with the real credential and forwards to a fixed HTTPS upstream (the host's own `*_HOST` overrides still apply) without following redirects;
 - enforces `maxCostUsd` across all routes from the usage in provider responses;
 - writes request metadata to `<run dir>.broker/requests.jsonl`. Request bodies and successful response bodies are never logged. For an unsuccessful upstream response, the record also keeps the first 4 KiB of the body as `error_body` (the provider's reason, e.g. for an HTTP 400), with every provider credential, per-job key, and planted token replaced by a label. The excerpt can still contain request content the provider echoed back; it stays in the host-side log and is never sent to the sandbox or a forge;
@@ -297,7 +297,7 @@ They are reported as incomplete and do not trigger disclosure, even when
 
 Each agent session summarizes its history once a model call uses more than 80%
 of the model's context window. The window comes from the provider; for a model
-the provider does not know, Goose assumes 128,000 tokens, so a larger model
+the provider does not know, `oi-kit` assumes 128,000 tokens, so a larger model
 compacts far too early. Set the real window with `context_limit` (CLI:
 `--context-limit`, NixOS: `contextLimit`):
 
@@ -382,10 +382,21 @@ Set `FIACH_SERVER_TOKEN` to require `Authorization: Bearer <token>` or `X-Fiach-
   ```bash
   curl http://localhost:3000/ready
   ```
-- **Read Prometheus metrics:** exposes scheduler jobs, durable review status counts, and recorded review cost.
+- **Read Prometheus metrics:** exposes scheduler jobs, durable review status counts, and recorded review cost and usage.
   ```bash
   curl http://localhost:3000/metrics
   ```
+  Usage totals are sums over the stored review records, like the cost gauge:
+  `fiach_recorded_review_tokens{kind="input"|"cached_input"|"output"}`,
+  `fiach_recorded_review_compactions`, and
+  `fiach_recorded_review_duration_seconds`. Divide by the `fiach_reviews`
+  counts for per-review averages. `cached_input` is the part of `input` the
+  provider reported as served from its prompt cache; it stays 0 when the
+  provider does not report cache usage. For one review, `/reviews` returns the
+  same figures as `input_tokens`, `cached_input_tokens`, `output_tokens`,
+  `compactions`, and `duration_secs`. Cached tokens and compactions count agent
+  sessions (lanes, coordinator, verifier) and read as 0 on records written
+  before they were tracked.
 - **List all reviewed PRs:**
   ```bash
   curl http://localhost:3000/reviews
@@ -587,7 +598,7 @@ timeout, uses the shared Jev request limits below, and counts against the finder
 budget. `dedupe_existing_comments` controls deduplication independently of lane
 selection.
 
-After the independent verifier finishes, Fiach fetches current PR discussion and uses TypeSafe Jev to compare verified findings with existing comments. Set `TYPESAFE_API_KEY` in the process environment or NixOS service environment file; review sandboxes reach Jev through the host model broker. Jev decisions take effect immediately, without shadow mode. The integration uses GDK’s `goose-providers` decision API with the direct TypeSafe provider and pins the model to `jev-1.13.0`. The Goose crates are pinned together to upstream commit `bf074d6d114690de6cbe7edc925cb26efdf6f16a` (Goose 1.60.0 / GDK 0.1.0-alpha.15), which includes decision-provider support. The reusable crates now use upstream `oi-kit-*` package names, aliased as `goose-*` in Fiach. Fiach retains answer validation, caching, cost budgets, and shared provider cooldowns.
+After the independent verifier finishes, Fiach fetches current PR discussion and uses TypeSafe Jev to compare verified findings with existing comments. Set `TYPESAFE_API_KEY` in the process environment or NixOS service environment file; review sandboxes reach Jev through the host model broker. Jev decisions take effect immediately, without shadow mode. The integration uses `oi-kit-providers`’s decision API with the direct TypeSafe provider and pins the model to `jev-1.13.0`. The `oi-kit` and `goose` crates are pinned together to upstream commit `12226d47d49606fae384e3e212c68f08ef862454` (`v1.62.0` / `oi-kit` `0.1.0-alpha.16`), which includes decision-provider support. Fiach retains answer validation, caching, cost budgets, and shared provider cooldowns.
 
 Jev compares each finding with batches of up to eight comments using typed choices: same root issue, different issue, or insufficient evidence. Suppression requires a same-issue probability of at least 0.98 and confidence of at least 0.95. A definite non-match requires a different-issue probability of at least 0.95 and confidence of at least 0.90 for every comment. Comment IDs come from the supplied discussion, and the artifact records the matched ID, model, probability, and confidence. These conservative thresholds are policy defaults, not an accuracy guarantee.
 
@@ -787,7 +798,7 @@ In your `flake.nix` or `configuration.nix`:
             environmentFile = "/run/secrets/fiach-env";
 
             # Optional tracing filter. Use fiach=debug or fiach=trace when debugging.
-            logFilter = "fiach=info,goose=warn,rmcp=warn,sacp=warn,reqwest=warn,hyper=warn,goose_providers::http_status=error";
+            logFilter = "fiach=info,goose=warn,oi_kit=warn,rmcp=warn,sacp=warn,reqwest=warn,hyper=warn,oi_kit_providers::http_status=error";
 
             # Sandbox Isolation (Highly Recommended)
             # Isolates each PR review inside a systemd-nspawn container.
@@ -898,14 +909,14 @@ The following options are available under `services.fiach`:
 | `allowedAuthorAssociations` | list of string | `["COLLABORATOR", "CONTRIBUTOR", "MEMBER", "OWNER"]` | GitHub PR author associations allowed to trigger daemon reviews. |
 | `maxWorkers` | integer | `1` | Maximum number of review jobs to run concurrently per polling query. `0` means unlimited. With multiple personas, each PR/persona pair is a review job. |
 | `drafts` | boolean | `false` | Whether to include draft PRs. |
-| `provider` | string | `"openrouter"` | Goose provider to use: `"openrouter"`, `"anthropic"`, `"openai"`, `"google"`, or `"chatgpt_codex"`. |
+| `provider` | string | `"openrouter"` | `oi-kit` provider to use: `"openrouter"`, `"anthropic"`, `"openai"`, `"google"`, or `"chatgpt_codex"`. |
 | `model` | string | `"google/gemini-3.1-pro-preview"` | Model to use with the selected provider. |
 | `verifierProvider` | string or null | `null` | Provider to use for the verifier pass. Defaults to `provider` when unset. |
 | `verifierModel` | string or null | `null` | Model to use for the verifier pass. Defaults to `model` when unset. |
 | `environmentFile` | path | *none* | Environment file containing host-only forge tokens (`GITHUB_TOKEN` / `FORGEJO_TOKEN`), the selected provider API key, and optionally `FIACH_SERVER_TOKEN`. |
 | `chatgptCodexTokenFile` | string or null | `null` | Writable path of the ChatGPT OAuth token file for `provider = "chatgpt_codex"`. Defaults to Goose's cache under the service home. |
 | `forgejoHost` | string or null | `null` | Host authorized to receive `FORGEJO_TOKEN`, e.g. `git.cashu.dev`. |
-| `logFilter` | string | `"fiach=info,goose=warn,rmcp=warn,sacp=warn,reqwest=warn,hyper=warn,goose_providers::http_status=error"` | Tracing filter passed to `RUST_LOG` for the daemon and sandboxed review children. |
+| `logFilter` | string | `"fiach=info,goose=warn,oi_kit=warn,rmcp=warn,sacp=warn,reqwest=warn,hyper=warn,oi_kit_providers::http_status=error"` | Tracing filter passed to `RUST_LOG` for the daemon and sandboxed review children. |
 | `persona` | string | `"builtin:security"` | Single persona source to use (e.g., `"builtin:security"`, `"builtin:pr-review"`, `"builtin:code-quality"`, or an absolute path). |
 | `personas` | list of string or null | `null` | Persona sources to run independently for each PR. Takes precedence over `persona`. |
 | `reviewLanes` | list of string | `[]` | Focused review lanes the host runs as inspection-only sessions inside each persona review before the coordinator submits one combined structured result. |

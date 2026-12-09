@@ -112,7 +112,7 @@ fn output_for_persona(
     Some(path.with_file_name(file_name))
 }
 
-/// Fiach — Autonomous AI-powered PR reviewer using goose.
+/// Fiach — Autonomous AI-powered PR reviewer using oi-kit.
 #[derive(Parser, Debug)]
 #[command(name = "fiach", version, about)]
 struct Cli {
@@ -175,7 +175,7 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
 
-        /// Goose provider to use (openrouter, anthropic, openai, google)
+        /// oi-kit provider to use (openrouter, anthropic, openai, google)
         #[arg(long)]
         provider: Option<String>,
 
@@ -204,7 +204,7 @@ enum Commands {
         #[arg(long)]
         persona: Option<String>,
 
-        /// Comma-separated review lanes to run as Goose subagents before the parent submits findings
+        /// Comma-separated review lanes to run as inspection-only oi-kit sessions before the coordinator submits findings
         #[arg(long)]
         review_lanes: Option<String>,
 
@@ -328,7 +328,7 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
 
-        /// Goose provider to use (openrouter, anthropic, openai, google)
+        /// oi-kit provider to use (openrouter, anthropic, openai, google)
         #[arg(long)]
         provider: Option<String>,
 
@@ -352,7 +352,7 @@ enum Commands {
         #[arg(long)]
         persona: Option<String>,
 
-        /// Comma-separated review lanes to run as Goose subagents before the parent submits findings
+        /// Comma-separated review lanes to run as inspection-only oi-kit sessions before the coordinator submits findings
         #[arg(long)]
         review_lanes: Option<String>,
 
@@ -524,7 +524,7 @@ enum Commands {
     },
 }
 
-// Goose logs failed provider responses verbatim at warn from http_status, and
+// oi-kit-providers logs failed provider responses verbatim at warn from http_status, and
 // they can echo prompt content. Fiach logs metadata-only request diagnostics.
 const DEFAULT_LOG_FILTER: &str = "fiach=info,goose=warn,oi_kit=warn,rmcp=warn,sacp=warn,reqwest=warn,hyper=warn,oi_kit_providers::http_status=error";
 
