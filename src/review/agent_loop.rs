@@ -5,12 +5,11 @@
 //! lives in memory for one phase; Fiach persists only its own artifacts.
 
 use std::{
-    collections::HashSet,
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -21,23 +20,28 @@ use goose::{
     model_config::model_config_from_user_config,
 };
 use oi_kit_agent::{
+    compaction::{CompactionEffect, CompactionOperation},
     empty_response::{EMPTY_RESPONSE_MESSAGE, EmptyResponseOperation},
     events::AgentEvent,
-    final_output::{
-        FINAL_OUTPUT_TOOL_NAME, FinalOutputOperation, FinalOutputSchemaSource, FinalOutputTool,
-    },
+    exit_on_error::ExitOnErrorOperation,
+    final_output::{FinalOutputOperation, FinalOutputSchemaSource, FinalOutputTool},
     inference::{InferenceEffect, InferenceRunner},
     machine::{EffectHandler, MachineSession, SessionLoader, StateMachine, Step},
+    max_turns::{MAX_TURNS_MESSAGE, MaxTurnsOperation},
     operation::{
-        ConversationEffect, Emitter, MachineEffect, Operation, OperationResult, applied,
-        assistant_turn_count, last_effective_role, messages_since_kickoff, not_applicable, yielded,
+        ConversationEffect, Emitter, MachineEffect, Operation, OperationResult, not_applicable,
+        yielded,
     },
     tool::{ToolOperation, ToolProvider},
+    unhandled_tool_calls::UnhandledToolCallsOperation,
+};
+use oi_kit_context_management::{
+    DEFAULT_COMPACTION_THRESHOLD, ProviderModel, TokenEstimator, format_message_for_compacting,
 };
 use oi_kit_providers::{
     base::Provider,
     conversation::{
-        Conversation, EffectiveRole,
+        Conversation,
         message::{ErrorContent, Message, MessageContent, MessageErrorKind},
         token_usage::ProviderUsage,
     },
@@ -151,7 +155,6 @@ pub(crate) struct AgentLoop {
     final_output_schema: Mutex<Option<serde_json::Value>>,
     conversation: Mutex<Conversation>,
     usage: UsageLog,
-    turn_limit_reached: Arc<AtomicBool>,
     /// Context size of the latest model call; drives proactive compaction.
     context_tokens: Arc<AtomicU64>,
 }
@@ -168,7 +171,6 @@ impl AgentLoop {
             final_output_schema: Mutex::new(config.final_output_schema),
             conversation: Mutex::new(Conversation::empty()),
             usage: UsageLog::default(),
-            turn_limit_reached: Arc::new(AtomicBool::new(false)),
             context_tokens: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -262,7 +264,6 @@ impl AgentLoop {
         mut on_message: impl FnMut(&Message),
     ) -> Result<ReplyEnd> {
         self.drop_trailing_error();
-        self.turn_limit_reached.store(false, Ordering::SeqCst);
         on_message(&message);
         lock(&self.conversation).push(message.with_generated_id_if_missing());
 
@@ -271,20 +272,30 @@ impl AgentLoop {
         let tools = host_tools.iter().fold(ToolOperation::new(), |op, tools| {
             op.with_provider(Arc::new(HostToolProvider(tools.clone())))
         });
-        let mut known: HashSet<String> = host_tools
-            .iter()
-            .flat_map(|tools| tools.tools())
-            .map(|tool| tool.name.to_string())
-            .collect();
-        if final_output_schema.is_some() {
-            known.insert(FINAL_OUTPUT_TOOL_NAME.to_owned());
-        }
+        let context_limit = self
+            .provider
+            .get_context_limit(
+                &self.model_config.model_name,
+                self.model_config.context_limit,
+            )
+            .await;
+        let compaction_threshold = if context_limit > 0 {
+            DEFAULT_COMPACTION_THRESHOLD
+        } else {
+            0.0
+        };
         let mut steps: Vec<Step<'_, LoopSession, LoopEffect>> = vec![
             Step::Operation(Arc::new(SystemPrompt(self.system_prompt(&host_tools)))),
+            Step::Operation(Arc::new(CompactionOperation::new(
+                Arc::new(ProviderModel::new(
+                    self.provider.clone(),
+                    self.model_config.clone(),
+                )),
+                Arc::new(ApproxTokenEstimator),
+                context_limit,
+                compaction_threshold,
+            ))),
             Step::Operation(Arc::new(tools)),
-            Step::Operation(Arc::new(UnknownTools(known))),
-            Step::Operation(Arc::new(EmptyResponseOperation)),
-            Step::Operation(Arc::new(EmptyResponse)),
         ];
         if let Some(schema) = final_output_schema {
             steps.push(Step::Operation(Arc::new(FinalOutputOperation::new(
@@ -293,16 +304,14 @@ impl AgentLoop {
             ))));
         }
         steps.extend([
-            Step::Operation(Arc::new(TurnLimit {
-                max_turns: self.max_turns.load(Ordering::SeqCst),
-                reached: self.turn_limit_reached.clone(),
-            })) as Step<'_, LoopSession, LoopEffect>,
-            Step::Operation(Arc::new(Compaction {
-                provider: self.provider.clone(),
-                model_config: self.model_config.clone(),
-                context_tokens: self.context_tokens.clone(),
-                reactive_attempted: AtomicBool::new(false),
-            })),
+            Step::Operation(Arc::new(UnhandledToolCallsOperation::new()))
+                as Step<'_, LoopSession, LoopEffect>,
+            Step::Operation(Arc::new(EmptyResponseOperation)),
+            Step::Operation(Arc::new(EmptyResponse)),
+            Step::Operation(Arc::new(MaxTurnsOperation::new(
+                self.max_turns.load(Ordering::SeqCst),
+            ))),
+            Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Inference(Arc::new(InferenceRunner::new(
                 self.provider.clone(),
                 self.model_config.clone(),
@@ -348,13 +357,19 @@ impl AgentLoop {
             .last()
             .and_then(|message| message.content.iter().find_map(MessageContent::as_error))
         {
+            if error.kind == MessageErrorKind::ResourceExhausted
+                && error.message == MAX_TURNS_MESSAGE
+            {
+                conversation.pop();
+                tracing::warn!(
+                    max_turns = self.max_turns.load(Ordering::SeqCst),
+                    "Agent reached the turn limit"
+                );
+                return Ok(ReplyEnd::TurnLimit);
+            }
             return Ok(ReplyEnd::ProviderError(error.clone()));
         }
-        Ok(if self.turn_limit_reached.load(Ordering::SeqCst) {
-            ReplyEnd::TurnLimit
-        } else {
-            ReplyEnd::Finished
-        })
+        Ok(ReplyEnd::Finished)
     }
 
     fn system_prompt(&self, tools: &[Arc<dyn HostTools>]) -> String {
@@ -387,6 +402,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) struct LoopSession {
     id: String,
     conversation: Conversation,
+    context_tokens: u64,
 }
 
 impl MachineSession for LoopSession {
@@ -397,13 +413,16 @@ impl MachineSession for LoopSession {
     fn conversation(&self) -> Option<&Conversation> {
         Some(&self.conversation)
     }
+
+    fn reported_context_tokens(&self) -> Option<i64> {
+        (self.context_tokens > 0).then(|| self.context_tokens.min(i64::MAX as u64) as i64)
+    }
 }
 
 pub(crate) enum LoopEffect {
     Conversation(ConversationEffect),
-    Usage(ProviderUsage),
-    /// Billable usage of a compaction call; it does not measure the context.
-    CompactionUsage(ProviderUsage),
+    Usage(Box<ProviderUsage>),
+    Compacted(Conversation),
 }
 
 impl MachineEffect for LoopEffect {
@@ -428,7 +447,13 @@ impl From<Message> for LoopEffect {
 
 impl InferenceEffect for LoopEffect {
     fn record_usage(usage: ProviderUsage) -> Self {
-        LoopEffect::Usage(usage)
+        LoopEffect::Usage(Box::new(usage))
+    }
+}
+
+impl CompactionEffect for LoopEffect {
+    fn compact(conversation: Conversation) -> Self {
+        LoopEffect::Compacted(conversation)
     }
 }
 
@@ -441,6 +466,7 @@ impl SessionLoader<LoopSession> for AgentLoop {
         Ok(LoopSession {
             id: self.id.clone(),
             conversation: lock(&self.conversation).clone(),
+            context_tokens: self.context_tokens.load(Ordering::SeqCst),
         })
     }
 }
@@ -459,12 +485,12 @@ impl EffectHandler<LoopSession, LoopEffect> for AgentLoop {
                     let tokens = nonnegative(usage.usage.input_tokens)
                         + nonnegative(usage.usage.output_tokens);
                     self.context_tokens.store(tokens, Ordering::SeqCst);
-                    self.usage.push(usage.clone());
+                    self.usage.push((**usage).clone());
                 }
-                LoopEffect::CompactionUsage(usage) => {
+                LoopEffect::Compacted(conversation) => {
+                    *lock(&self.conversation) = conversation.clone();
                     self.context_tokens.store(0, Ordering::SeqCst);
                     self.usage.compactions.fetch_add(1, Ordering::SeqCst);
-                    self.usage.push(usage.clone());
                 }
                 LoopEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
                     lock(&self.conversation).push(message.clone());
@@ -554,53 +580,22 @@ impl Operation<LoopSession, LoopEffect> for SystemPrompt {
     }
 }
 
-/// Answers calls to tools no host service provides, so the model can correct
-/// itself instead of the turn stalling on an unanswered request.
-struct UnknownTools(HashSet<String>);
+/// Lightweight token estimator for `CompactionOperation`'s unreported tool
+/// output accounting and retained-context sizing.
+struct ApproxTokenEstimator;
 
 #[async_trait::async_trait]
-impl Operation<LoopSession, LoopEffect> for UnknownTools {
-    fn name(&self) -> &'static str {
-        "unknown_tools"
+impl TokenEstimator for ApproxTokenEstimator {
+    async fn count_chat_tokens(&self, system: &str, messages: &[Message]) -> usize {
+        let message_tokens: usize = messages
+            .iter()
+            .map(|message| format_message_for_compacting(message).len().div_ceil(4))
+            .sum();
+        system.len().div_ceil(4) + message_tokens
     }
 
-    async fn run(
-        &self,
-        _session: &LoopSession,
-        conversation: &Conversation,
-        emit: &Emitter,
-    ) -> Result<OperationResult<LoopEffect>> {
-        let turn = messages_since_kickoff(conversation)?;
-        let answered: HashSet<&str> = turn
-            .iter()
-            .flat_map(Message::get_tool_response_ids)
-            .collect();
-        let mut response = Message::user();
-        for request in turn
-            .iter()
-            .flat_map(|message| &message.content)
-            .filter_map(MessageContent::as_tool_request)
-            .filter(|request| !answered.contains(request.id.as_str()))
-        {
-            let Ok(call) = &request.tool_call else {
-                continue;
-            };
-            if self.0.contains(call.name.as_ref()) {
-                continue;
-            }
-            response.add_tool_response_with_metadata(
-                request.id.clone(),
-                Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "Tool {} is not available",
-                    call.name
-                ))])),
-                request.metadata.as_ref(),
-            );
-        }
-        if response.get_tool_response_ids().is_empty() {
-            return not_applicable();
-        }
-        applied([LoopEffect::from(emit.message(response))])
+    async fn count_text_tokens(&self, text: &str) -> usize {
+        text.len().div_ceil(4)
     }
 }
 
@@ -815,160 +810,8 @@ impl Operation<LoopSession, LoopEffect> for EmptyResponse {
     }
 }
 
-/// Summarizes the conversation before a model call once the previous call used
-/// most of the model's context window, or once after a context overflow. The
-/// summary replaces the history the model sees; the originals stay recorded.
-struct Compaction {
-    provider: Arc<dyn Provider>,
-    model_config: ModelConfig,
-    context_tokens: Arc<AtomicU64>,
-    reactive_attempted: AtomicBool,
-}
-
-impl Compaction {
-    async fn over_threshold(&self) -> bool {
-        let tokens = self.context_tokens.load(Ordering::SeqCst);
-        if tokens == 0 {
-            return false;
-        }
-        let limit = self
-            .provider
-            .get_context_limit(
-                &self.model_config.model_name,
-                self.model_config.context_limit,
-            )
-            .await;
-        limit > 0
-            && tokens as f64
-                > limit as f64 * oi_kit_context_management::DEFAULT_COMPACTION_THRESHOLD
-    }
-}
-
-#[async_trait::async_trait]
-impl Operation<LoopSession, LoopEffect> for Compaction {
-    fn name(&self) -> &'static str {
-        "compaction"
-    }
-
-    async fn run(
-        &self,
-        session: &LoopSession,
-        conversation: &Conversation,
-        _emit: &Emitter,
-    ) -> Result<OperationResult<LoopEffect>> {
-        let turn = messages_since_kickoff(conversation)?;
-        let overflowed = conversation.last().and_then(Message::error_kind)
-            == Some(MessageErrorKind::ContextLengthExceeded);
-        let conversation = if overflowed {
-            // One reactive attempt per reply; a second overflow is final.
-            if self.reactive_attempted.swap(true, Ordering::SeqCst) {
-                return not_applicable();
-            }
-            let mut messages = conversation.messages().clone();
-            messages.pop();
-            Conversation::new_unvalidated(messages)
-        } else {
-            let awaiting_model = matches!(
-                last_effective_role(turn)?,
-                EffectiveRole::User | EffectiveRole::Tool
-            );
-            if !awaiting_model || !self.over_threshold().await {
-                return not_applicable();
-            }
-            conversation.clone()
-        };
-        tracing::info!(
-            session_id = %session.id,
-            overflowed,
-            context_tokens = self.context_tokens.load(Ordering::SeqCst),
-            "Compacting agent conversation"
-        );
-        let model = oi_kit_context_management::ProviderModel::new(
-            self.provider.clone(),
-            self.model_config.clone(),
-        );
-        let visible: Vec<_> = conversation
-            .messages()
-            .iter()
-            .filter(|message| message.is_agent_visible())
-            .map(Message::agent_visible_content)
-            .collect();
-        match oi_kit_context_management::summarize(
-            &model,
-            None,
-            &oi_kit_context_management::Templates::default(),
-            &visible,
-        )
-        .await
-        {
-            Ok(result) => {
-                let mut messages: Vec<_> = conversation
-                    .messages()
-                    .iter()
-                    .cloned()
-                    .map(|mut message| {
-                        message.metadata = message.metadata.with_agent_invisible();
-                        message
-                    })
-                    .collect();
-                messages.push(result.message);
-                // Preserve the current task after the summary so inference can continue.
-                if let Some(kickoff) = messages_since_kickoff(&conversation)?.first() {
-                    let mut prompt = kickoff.clone().agent_only();
-                    prompt.id = None;
-                    messages.push(prompt);
-                }
-                applied([
-                    LoopEffect::Conversation(ConversationEffect::ReplaceConversation(
-                        Conversation::new_unvalidated(messages),
-                    )),
-                    LoopEffect::CompactionUsage(result.usage),
-                ])
-            }
-            Err(error) => {
-                // Continue uncompacted; an overflow then ends the reply as a
-                // provider error.
-                tracing::warn!(session_id = %session.id, error = %error, "Compaction failed");
-                not_applicable()
-            }
-        }
-    }
-}
-
 fn nonnegative(tokens: Option<i64>) -> u64 {
     tokens.unwrap_or(0).max(0) as u64
-}
-
-/// Stops the reply before a model call once the turn has used its budget.
-struct TurnLimit {
-    max_turns: u32,
-    reached: Arc<AtomicBool>,
-}
-
-#[async_trait::async_trait]
-impl Operation<LoopSession, LoopEffect> for TurnLimit {
-    fn name(&self) -> &'static str {
-        "turn_limit"
-    }
-
-    async fn run(
-        &self,
-        _session: &LoopSession,
-        conversation: &Conversation,
-        _emit: &Emitter,
-    ) -> Result<OperationResult<LoopEffect>> {
-        let turn = messages_since_kickoff(conversation)?;
-        let awaiting_model = matches!(
-            last_effective_role(turn)?,
-            EffectiveRole::User | EffectiveRole::Tool
-        );
-        if !awaiting_model || assistant_turn_count(turn) < self.max_turns {
-            return not_applicable();
-        }
-        tracing::warn!(max_turns = self.max_turns, "Agent reached the turn limit");
-        self.reached.store(true, Ordering::SeqCst);
-        yielded()
-    }
 }
 
 /// Retry budget shared by every reply within one agent phase.
@@ -1113,6 +956,7 @@ pub(crate) mod testing {
 mod tests {
     use super::{testing::Scripted, *};
 
+    use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
     use oi_kit_providers::conversation::message::MessageContent;
     use oi_kit_providers::errors::ProviderError;
     use rmcp::model::Role;
@@ -1644,7 +1488,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_context_overflow_is_compacted_and_retried_once() {
+    async fn a_context_overflow_is_compacted_up_to_the_retry_limit() {
         let provider = Scripted::new(vec![
             Err(ProviderError::ContextLengthExceeded("too long".into())),
             Ok(Message::assistant().with_text("SUMMARY")),
@@ -1663,12 +1507,19 @@ mod tests {
             .unwrap();
         assert_eq!(end, ReplyEnd::Finished);
         assert_eq!(recovered.final_text(), "done");
+        assert_eq!(recovered.compactions(), 1);
 
+        // CompactionOperation attempts at most MAX_CONTEXT_ERROR_COMPACTIONS (2)
+        // reactive compactions per turn before ExitOnErrorOperation ends it.
         let provider = Scripted::new(vec![
             Err(ProviderError::ContextLengthExceeded("too long".into())),
-            Ok(Message::assistant().with_text("SUMMARY")),
+            Ok(Message::assistant().with_text("SUMMARY 1")),
             Err(ProviderError::ContextLengthExceeded(
                 "still too long".into(),
+            )),
+            Ok(Message::assistant().with_text("SUMMARY 2")),
+            Err(ProviderError::ContextLengthExceeded(
+                "still too long again".into(),
             )),
         ]);
         let tools = Arc::new(Echo(Mutex::new(Vec::new())));
@@ -1685,7 +1536,8 @@ mod tests {
             panic!("expected a final overflow, got {end:?}");
         };
         assert_eq!(error.kind, MessageErrorKind::ContextLengthExceeded);
-        assert_eq!(lock(&provider.calls).len(), 3);
+        assert_eq!(lock(&provider.calls).len(), 5);
+        assert_eq!(repeated.compactions(), 2);
     }
 
     #[test]
@@ -1705,5 +1557,65 @@ mod tests {
         let error = retry.provider_error(&transient).unwrap_err();
         assert!(!super::super::is_fatal_provider_error(&error));
         assert!(format!("{error:#}").contains("after 0 retries"));
+    }
+
+    #[tokio::test]
+    async fn large_unreported_tool_output_triggers_proactive_compaction() {
+        struct BigTool;
+
+        #[async_trait::async_trait]
+        impl HostTools for BigTool {
+            fn tools(&self) -> Vec<Tool> {
+                vec![Tool::new(
+                    "big",
+                    "Return a large payload",
+                    Arc::new(serde_json::Map::new()),
+                )]
+            }
+
+            async fn call(
+                &self,
+                _name: &str,
+                _arguments: Option<JsonObject>,
+                _cancel: CancellationToken,
+            ) -> CallToolResult {
+                // ~2,500 estimated tokens, pushing a 2,000-token window over 80%.
+                CallToolResult::success(vec![ContentBlock::text("x".repeat(10_000))])
+            }
+        }
+
+        let provider = Scripted::reporting(
+            vec![
+                Ok(tool_call("call-1", "big")),
+                Ok(Message::assistant().with_text("SUMMARY OF BIG OUTPUT")),
+                Ok(Message::assistant().with_text("done")),
+            ],
+            Some(100),
+        );
+        let agent = AgentLoop::new(
+            "test",
+            LoopConfig {
+                provider: provider.clone(),
+                model_config: ModelConfig::new("scripted").with_context_limit(Some(2_000)),
+                system_prompt: "Policy.".into(),
+                tools: vec![Arc::new(BigTool)],
+                max_turns: 10,
+                final_output_schema: None,
+            },
+        );
+
+        let end = agent
+            .reply(
+                Message::user().with_text("go"),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(end, ReplyEnd::Finished);
+        assert_eq!(agent.final_text(), "done");
+        assert_eq!(agent.compactions(), 1);
+        assert_eq!(lock(&provider.calls).len(), 3);
     }
 }
