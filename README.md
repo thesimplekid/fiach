@@ -383,7 +383,7 @@ Set `FIACH_SERVER_TOKEN` to require `Authorization: Bearer <token>` or `X-Fiach-
   ```bash
   curl http://localhost:3000/ready
   ```
-- **Read Prometheus metrics:** exposes scheduler jobs, durable review status counts, and recorded review cost and usage.
+- **Read Prometheus metrics:** exposes scheduler jobs, deduplicated backlog counts by lifecycle phase (`fiach_review_backlog{phase="..."}`), last completed discovery timestamp (`fiach_poll_last_discovery_timestamp_seconds`), durable review status counts, and recorded review cost and usage.
   ```bash
   curl http://localhost:3000/metrics
   ```
@@ -438,29 +438,38 @@ Set `FIACH_SERVER_TOKEN` to require `Authorization: Bearer <token>` or `X-Fiach-
 ### Review backlog for Grafana
 
 Use `GET /reviews/backlog` for a per-PR table and `/metrics` for Prometheus
-aggregates. A Grafana JSON data source can send the server token as a secure
-Bearer header and read the `items` array. For example, this prints every
-eligible waiting PR, including work deferred beyond scheduler capacity:
+aggregates (`fiach_review_backlog{phase="..."}` and
+`fiach_poll_last_discovery_timestamp_seconds`). A Grafana JSON data source can
+send the server token as a secure Bearer header and read the `items` array.
+Optional query parameters narrow results server-side before pagination:
+`phase` (comma-separated phases, e.g. `eligible_waiting,running,needs_intervention`),
+`source` (comma-separated `poll`, `scheduler`, `history`), `repository` (exact
+target), and `in_latest_discovery` (`true` or `false`). Unknown `phase` or
+`source` values return `400`. For example, this prints every eligible waiting
+PR, including work deferred beyond scheduler capacity:
 
 ```bash
 offset=0
 while [[ $offset != null ]]; do
   page=$(curl -fsS -H "Authorization: Bearer $FIACH_SERVER_TOKEN" \
-    "http://localhost:3000/reviews/backlog?offset=$offset&limit=100") || exit 1
-  jq -r '.items[] | select(.phase == "eligible_waiting") |
-    [.repository, .pr_number, .commit_hash, .review_kind, .source] | @tsv' <<< "$page"
+    "http://localhost:3000/reviews/backlog?phase=eligible_waiting&offset=$offset&limit=100") || exit 1
+  jq -r '.items[] | [.repository, .pr_number, .commit_hash, .review_kind, .source] | @tsv' <<< "$page"
   offset=$(jq -r '.next_offset' <<< "$page")
 done
 ```
 
 Each item represents one repository, PR number, head commit and review kind.
 `source=poll` means deferred work. `source=scheduler` identifies an admitted
-job with an ID and queue/start timestamps. Poll work becomes `eligible_waiting`
-after the eligibility checks pass. Workers recheck before claiming the review.
-`candidate` covers requests awaiting checks, including manual requests whose
-head is still `pending`. A manual job can claim several personas in sequence.
-`running` starts at the concrete review claim. A checked job that a later poll
-drops while queued is `retired` until the scheduler drains it.
+job with an ID, queue/start timestamps, and sanitized `failure_stage` and
+`failure_reason` categories when a job fails. Poll work becomes
+`eligible_waiting` after the eligibility checks pass. Workers recheck before
+claiming the review. `candidate` covers requests awaiting checks, including
+manual requests whose head is still `pending`. A manual job can claim several
+personas in sequence. `running` starts at the concrete review claim. A checked
+job that a later completed poll drops while queued is `retired` until the
+scheduler drains it; a failed forge poll for a repository preserves that
+repository's previously discovered backlog and does not advance
+`discovery_at` if no repository completed discovery.
 
 `source=history` means there is no live job or deferred request for that row.
 The nested `record` gives the latest durable outcome for that target, retry

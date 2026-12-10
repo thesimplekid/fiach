@@ -270,20 +270,24 @@ async fn readiness_check(State(state): State<AppState>) -> impl IntoResponse {
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     let scheduler = state.scheduler.stats().await;
     match state.state_store.list().await {
-        Ok(reviews) => (
-            StatusCode::OK,
-            [(
-                header::CONTENT_TYPE,
-                "text/plain; version=0.0.4; charset=utf-8",
-            )],
-            format!(
-                "{}{}{}",
-                render_metrics(&scheduler, &reviews),
-                render_processing_metrics(&state.scheduler.processing_health().await),
-                render_circuit_metrics(&state.provider_circuit.snapshot()),
-            ),
-        )
-            .into_response(),
+        Ok(reviews) => {
+            let (poll, jobs) = state.scheduler.backlog().await;
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )],
+                format!(
+                    "{}{}{}{}",
+                    render_metrics(&scheduler, &reviews),
+                    backlog::render_metrics(&reviews, &poll, jobs, unix_now()),
+                    render_processing_metrics(&state.scheduler.processing_health().await),
+                    render_circuit_metrics(&state.provider_circuit.snapshot()),
+                ),
+            )
+                .into_response()
+        }
         Err(error) => {
             tracing::error!(error = %error, "Metrics endpoint could not read review state");
             (
@@ -904,5 +908,45 @@ mod tests {
         assert!(metrics.contains("fiach_recorded_review_tokens{kind=\"output\"} 20"));
         assert!(metrics.contains("fiach_recorded_review_compactions 3"));
         assert!(metrics.contains("fiach_recorded_review_duration_seconds 60"));
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_includes_backlog_and_discovery_freshness() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let scheduler = crate::scheduler::start(
+            1,
+            cancel.clone(),
+            Arc::new(|_, _| Box::pin(async { Ok(crate::scheduler::ExecutionStatus::Skipped) })),
+        );
+        {
+            let mut poll = scheduler.poll.lock().await;
+            let target = crate::scheduler::ReviewTarget {
+                repository: "acme/repo".into(),
+                pr_number: 42,
+                commit_hash: "head42".into(),
+                review_kind: "security".into(),
+            };
+            poll.refreshed_at = Some(1_700_000_555);
+            poll.observed.insert(target.clone());
+            poll.candidates.insert(target.clone(), true);
+            poll.deferred.insert(target, true);
+        }
+        let state = AppState {
+            state_store: Arc::new(RedbStateStore::open(dir.path().join("db"), None).unwrap()),
+            scheduler,
+            provider_circuit: crate::broker::CircuitBreaker::disabled(),
+            server_token: None,
+        };
+
+        let response = metrics(State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("fiach_review_backlog{phase=\"eligible_waiting\"} 1"));
+        assert!(text.contains("fiach_poll_last_discovery_timestamp_seconds 1700000555"));
+        cancel.cancel();
     }
 }

@@ -199,11 +199,18 @@ impl ReviewJob {
 
 #[derive(Clone, Default)]
 struct DiscoveryBatch {
+    /// Repositories whose configured PR-state and trigger queries all succeeded.
+    /// Only targets in these repositories can be retired as absent from discovery.
+    completed_repos: HashSet<String>,
     observed: HashSet<ReviewTarget>,
     requests: Vec<ReviewRequest<DaemonWork>>,
 }
 
 impl DiscoveryBatch {
+    fn mark_repo_complete(&mut self, repo: &str) {
+        self.completed_repos.insert(repo.to_string());
+    }
+
     fn add(
         &mut self,
         repo: &str,
@@ -238,7 +245,16 @@ struct PendingPollReviews {
 }
 
 impl PendingPollReviews {
+    #[cfg(test)]
     fn refresh(&mut self, discoveries: Vec<ReviewRequest<DaemonWork>>) {
+        self.refresh_for_repos(discoveries, None);
+    }
+
+    fn refresh_for_repos(
+        &mut self,
+        discoveries: Vec<ReviewRequest<DaemonWork>>,
+        completed_repos: Option<&HashSet<String>>,
+    ) {
         let mut order = VecDeque::new();
         let mut latest = HashMap::new();
         for request in discoveries {
@@ -249,17 +265,62 @@ impl PendingPollReviews {
         }
 
         // Keep deferred targets ahead of repeat discoveries, using fresh payloads.
-        // Targets that no longer match discovery are dropped.
-        self.requests = self
-            .requests
-            .drain(..)
-            .map(|request| request.target)
-            .chain(order)
-            .filter_map(|target| latest.remove(&target))
-            .collect();
-        self.requests
+        // Drop absent targets only for repositories whose discovery completed.
+        let mut refreshed = VecDeque::new();
+        for existing in self.requests.drain(..) {
+            if let Some(updated) = latest.remove(&existing.target) {
+                refreshed.push_back(updated);
+            } else if completed_repos
+                .is_some_and(|repos| !repos.contains(&existing.target.repository))
+            {
+                refreshed.push_back(existing);
+            }
+        }
+        for target in order {
+            if let Some(request) = latest.remove(&target) {
+                refreshed.push_back(request);
+            }
+        }
+        refreshed
             .make_contiguous()
             .sort_by_key(|request| request.is_retry);
+        self.requests = refreshed;
+    }
+
+    async fn apply_batch(
+        &mut self,
+        scheduler: &SchedulerHandle<DaemonWork>,
+        batch: DiscoveryBatch,
+        now: i64,
+    ) {
+        let completed = batch.completed_repos;
+        let fresh_candidates: Vec<_> = batch
+            .requests
+            .iter()
+            .map(|r| (r.target.clone(), r.poll_eligible == Some(true)))
+            .collect();
+        self.refresh_for_repos(batch.requests, Some(&completed));
+        let mut poll = scheduler.poll.lock().await;
+        poll.observed
+            .retain(|target| !completed.contains(&target.repository));
+        poll.observed.extend(batch.observed);
+        if !completed.is_empty() {
+            poll.refreshed_at = Some(now);
+        }
+        poll.deferred = self
+            .requests
+            .iter()
+            .map(|r| (r.target.clone(), r.poll_eligible == Some(true)))
+            .collect();
+        poll.candidates
+            .retain(|target, _| !completed.contains(&target.repository));
+        for (target, eligible) in fresh_candidates {
+            poll.candidates.insert(target, eligible);
+        }
+        for request in &self.requests {
+            poll.candidates
+                .insert(request.target.clone(), request.poll_eligible == Some(true));
+        }
     }
 
     async fn submit(
@@ -290,16 +351,8 @@ impl PendingPollReviews {
         loop {
             if refresh {
                 let batch = discoveries.borrow_and_update().clone();
-                self.refresh(batch.requests);
-                let mut poll = scheduler.poll.lock().await;
-                poll.observed = batch.observed;
-                poll.refreshed_at = Some(OffsetDateTime::now_utc().unix_timestamp());
-                poll.deferred = self
-                    .requests
-                    .iter()
-                    .map(|r| (r.target.clone(), r.poll_eligible == Some(true)))
-                    .collect();
-                poll.candidates = poll.deferred.clone();
+                self.apply_batch(scheduler, batch, OffsetDateTime::now_utc().unix_timestamp())
+                    .await;
                 refresh = false;
             }
             match self.submit(scheduler, cancel).await {
@@ -1150,8 +1203,10 @@ pub async fn run_daemon(
             tracing::debug!(repo = %repo, "Checking for open PRs");
 
             let forge = crate::forge::client(repo)?;
+            let mut repo_complete = !params.pr_states.is_empty();
             for state in &params.pr_states {
                 if cancel_token.is_cancelled() {
+                    repo_complete = false;
                     break;
                 }
 
@@ -1168,6 +1223,7 @@ pub async fn run_daemon(
                 let mut prs = Vec::new();
                 let mut seen_prs = HashSet::new();
                 let mut any_succeeded = false;
+                let mut all_queries_succeeded = true;
                 for search_query in &search_queries {
                     match forge
                         .adapter()
@@ -1188,15 +1244,20 @@ pub async fn run_daemon(
                             }
                         }
                         Err(error) => {
+                            all_queries_succeeded = false;
                             tracing::error!(repo = %repo, state = %state, error = %error, "Failed to discover PRs");
                         }
                     }
+                }
+                if !all_queries_succeeded {
+                    repo_complete = false;
                 }
                 if !any_succeeded {
                     continue;
                 }
 
                 if let Err(e) = populate_author_associations(repo, &mut prs).await {
+                    repo_complete = false;
                     tracing::error!(
                         repo = %repo,
                         state = %state,
@@ -1222,12 +1283,16 @@ pub async fn run_daemon(
                 );
                 for job in jobs {
                     if cancel_token.is_cancelled() {
+                        repo_complete = false;
                         break;
                     }
                     let eligibility =
                         check_eligibility(&params, repo, &job, ReviewOrigin::Poll).await;
                     discoveries.add(repo, job, eligibility.map(|(decision, _)| decision));
                 }
+            }
+            if repo_complete && !cancel_token.is_cancelled() {
+                discoveries.mark_repo_complete(repo);
             }
         }
 
@@ -3019,6 +3084,10 @@ mod tests {
                 })
                 .collect();
             DiscoveryBatch {
+                completed_repos: requests
+                    .iter()
+                    .map(|r| r.target.repository.clone())
+                    .collect(),
                 observed: requests.iter().map(|r| r.target.clone()).collect(),
                 requests,
             }
@@ -3098,6 +3167,87 @@ mod tests {
         );
         assert_eq!(pending.requests.len(), 1);
         assert_eq!(scheduler.stats().await.total, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_discovery_preserves_backlog_and_freshness_per_repo() {
+        let cancel = CancellationToken::new();
+        let (pause_tx, pause_rx) = tokio::sync::watch::channel(true);
+        let handler = std::sync::Arc::new(|_: DaemonWork, _: CancellationToken| {
+            Box::pin(async { Ok(ExecutionStatus::Skipped) })
+                as BoxFuture<'static, Result<ExecutionStatus>>
+        });
+        let scheduler = crate::scheduler::start_gated(1, cancel.clone(), handler, Some(pause_rx));
+        let mut pending = PendingPollReviews::default();
+
+        // PRs 1..=11 belong to "owner/first", PRs 12..=20 belong to "owner/second".
+        let make_req = |pr: u64| {
+            let mut req = poll_request(pr);
+            req.poll_eligible = Some(true);
+            req
+        };
+        let initial_requests: Vec<_> = (1..=20).map(make_req).collect();
+        let initial_batch = DiscoveryBatch {
+            completed_repos: HashSet::from(["owner/first".to_string(), "owner/second".to_string()]),
+            observed: initial_requests.iter().map(|r| r.target.clone()).collect(),
+            requests: initial_requests,
+        };
+        pending.apply_batch(&scheduler, initial_batch, 100).await;
+        // Scheduler capacity is 16 while paused, so PRs 1..=16 are queued and 17..=20 stay deferred.
+        assert_eq!(
+            pending.submit(&scheduler, &cancel).await,
+            Err(SubmitError::Full)
+        );
+        let (poll, _) = scheduler.backlog().await;
+        assert_eq!(poll.refreshed_at, Some(100));
+        assert_eq!(poll.deferred.len(), 4);
+        assert_eq!(poll.candidates.len(), 20);
+
+        // Total failure: no repository completed discovery -> preserve everything and keep refreshed_at.
+        pending
+            .apply_batch(&scheduler, DiscoveryBatch::default(), 200)
+            .await;
+        let (poll, _) = scheduler.backlog().await;
+        assert_eq!(poll.refreshed_at, Some(100));
+        assert_eq!(poll.deferred.len(), 4);
+        assert_eq!(poll.candidates.len(), 20);
+        assert_eq!(poll.observed.len(), 20);
+
+        // Partial failure: "owner/first" succeeds with only PR 1 remaining,
+        // while "owner/second" fails discovery -> retire owner/first PRs 2..=11,
+        // preserve all owner/second queued + deferred + observed entries, and advance refreshed_at.
+        let pr1 = make_req(1);
+        let partial_batch = DiscoveryBatch {
+            completed_repos: HashSet::from(["owner/first".to_string()]),
+            observed: HashSet::from([pr1.target.clone()]),
+            requests: vec![pr1.clone()],
+        };
+        pending.apply_batch(&scheduler, partial_batch, 300).await;
+        let (poll, _) = scheduler.backlog().await;
+        assert_eq!(poll.refreshed_at, Some(300));
+        // owner/first: only PR 1 remains in observed and candidates.
+        assert!(poll.observed.contains(&pr1.target));
+        assert!(!poll.observed.contains(&poll_request(2).target));
+        assert!(poll.candidates.contains_key(&pr1.target));
+        assert!(!poll.candidates.contains_key(&poll_request(2).target));
+        // owner/second: queued (12..=16) and deferred (17..=20) are all preserved.
+        for pr in 12..=20 {
+            let target = poll_request(pr).target;
+            assert!(poll.observed.contains(&target), "observed missing PR {pr}");
+            assert!(
+                poll.candidates.contains_key(&target),
+                "candidates missing PR {pr}"
+            );
+        }
+        for pr in 17..=20 {
+            assert!(
+                poll.deferred.contains_key(&poll_request(pr).target),
+                "deferred missing PR {pr}"
+            );
+        }
+
+        drop(pause_tx);
+        cancel.cancel();
     }
 
     #[test]
